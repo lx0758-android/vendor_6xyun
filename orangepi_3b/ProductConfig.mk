@@ -203,6 +203,17 @@ PRODUCT_PACKAGES += \
 # 编解码器只注册 AIDL 服务，默认发现方式会导致编码器列表为空
 PRODUCT_VENDOR_PROPERTIES += media.c2.hal.selection=aidl
 
+# 硬件 H.264 编码：rkvenc(VEPU540) 的 AIDL Codec2 组件商店 + 编解码器清单。
+# 只注册 c2.v4l2.avc.encoder，软件编解码器仍由 APEX 提供。
+PRODUCT_PACKAGES += \
+    android.hardware.media.c2-service-6xyun \
+    media_codecs_c2_6xyun
+
+# /dev/video* 默认 0600 root root，编码服务以 mediacodec 用户运行，
+# 需要 camera 组读写权限才能打开 rkvenc 的 M2M 节点。
+PRODUCT_COPY_FILES += \
+    device/6xyun/orangepi_3b/etc/ueventd.rc:$(TARGET_COPY_OUT_VENDOR)/etc/ueventd.rc
+
 # 软件编解码器跑在 APEX 里，不提供 HAL 输入面；不切到 AIDL 图形缓冲源时，
 # 创建编码输入面会因取不到输入面而空指针崩溃（投屏/录屏必现）。
 PRODUCT_VENDOR_PROPERTIES += debug.stagefright.c2inputsurface=-1
@@ -250,9 +261,15 @@ PRODUCT_COPY_FILES += \
 #
 # Soong 不跟随软链接目录，厂商实现的命名空间必须使用实际路径；
 # Make 层（PRODUCT_COPY_FILES、BOARD_SEPOLICY_DIRS 等）仍使用 vendor/6xyun。
+#
+# 这里列出的路径会把命名空间内的模块导出给 Make：Codec2 服务通过 required
+# 引用 external/v4l2_codec2 的库，未导出时 Kati 会报 non-existent module。
+# 注意 Soong 侧的跨命名空间依赖仍需各自的 soong_namespace imports 声明。
 # ---------------------------------------------------------------------------
 PRODUCT_SOONG_NAMESPACES += \
     device/6xyun/.root/vendor_6xyun \
-    external/minigbm \
+    device/6xyun/.root/vendor_6xyun/hardware/media/codec2 \
     external/drm_hwcomposer \
-    external/swiftshader
+    external/minigbm \
+    external/swiftshader \
+    external/v4l2_codec2

@@ -17,6 +17,9 @@
 /(vendor|system/vendor)/bin/hw/android\.hardware\.power-service\.6xyun u:object_r:hal_power_default_exec:s0
 /(vendor|system/vendor)/bin/hw/android\.hardware\.lights-service\.6xyun u:object_r:hal_light_default_exec:s0
 /(vendor|system/vendor)/bin/hw/android\.hardware\.health-service\.6xyun u:object_r:hal_health_default_exec:s0
+# Codec2 硬件编码服务沿用平台 mediacodec 域（已是 hal_codec2 server，
+# 且对 video_device 有读写权限），这里只补可执行文件的标签。
+/(vendor|system/vendor)/bin/hw/android\.hardware\.media\.c2-service-6xyun u:object_r:mediacodec_exec:s0
 
 # 图形设备节点（为后续硬件服务阶段预留类型）
 /dev/mali0              u:object_r:gpu_device:s0

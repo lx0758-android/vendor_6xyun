@@ -1,0 +1,8 @@
+<manifest version="1.0" type="device">
+    <!-- 厂商硬件编码器商店。实例名 default 在客户端排序中优先级最高。 -->
+    <hal format="aidl">
+        <name>android.hardware.media.c2</name>
+        <version>1</version>
+        <fqname>IComponentStore/default</fqname>
+    </hal>
+</manifest>

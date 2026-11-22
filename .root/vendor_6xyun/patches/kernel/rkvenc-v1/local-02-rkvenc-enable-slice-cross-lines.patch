@@ -1,0 +1,30 @@
+diff --git a/drivers/media/platform/rockchip/rkvenc/rkvenc-vepu541-h264.c b/drivers/media/platform/rockchip/rkvenc/rkvenc-vepu541-h264.c
+index faa25ef6ebfc..6503d54ca328 100644
+--- a/drivers/media/platform/rockchip/rkvenc/rkvenc-vepu541-h264.c
++++ b/drivers/media/platform/rockchip/rkvenc/rkvenc-vepu541-h264.c
+@@ -196,6 +196,7 @@ void rkvenc_vepu541_h264_build(const struct rkvenc_frame *f,
+ 	rkvenc_img_l1(img, RKVENC_ENC_PIC, pic);
+ 
+ 	rkvenc_img_l1(img, RKVENC_DTRNS_CFG, RKVENC_DTRNS_CFG_DSPR_OTSD);
++	rkvenc_img_l1(img, RKVENC_SLI_CRS, RKVENC_SLI_CRS_EN);
+ 
+ 	rkvenc_img_l1(img, RKVENC_KLUT_OFST, f->intra ? 0 : 3);
+ 	for (i = 0; i < RKVENC_KLUT_WORDS; i++)
+diff --git a/drivers/media/platform/rockchip/rkvenc/rkvenc-vepu541-regs.h b/drivers/media/platform/rockchip/rkvenc/rkvenc-vepu541-regs.h
+index 82c9e737492e..b0cfa5465a71 100644
+--- a/drivers/media/platform/rockchip/rkvenc/rkvenc-vepu541-regs.h
++++ b/drivers/media/platform/rockchip/rkvenc/rkvenc-vepu541-regs.h
+@@ -67,6 +67,13 @@
+ #define RKVENC_SRC_PROC				0x058
+ #define   RKVENC_SRC_PROC_TXA_EN		BIT(29)
+ 
++/*
++ * Slice cut cross lines enable（H.264 only）。MPP 在公共初始化里无条件
++ * 置 1；驱动此前没有写，寄存器保持 0。
++ */
++#define RKVENC_SLI_CRS				0x05c
++#define   RKVENC_SLI_CRS_EN			BIT(31)
++
+ #define RKVENC_KLUT_OFST			0x064
+ #define RKVENC_KLUT_WGT(n)			(0x068 + 4 * (n))
+ #define   RKVENC_KLUT_WORDS			24

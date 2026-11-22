@@ -12,6 +12,7 @@ U-Boot 和 Kernel 也以软连接的形似连接到 u-boot 和 kernel-x.xx 目�
 
 - **Agent 禁止执行编译**：不得运行 `m`、`make`、`soong_build`、`ninja` 等构建命令。涉及编译时，只能输出“可以编译了”，并给出具体命令，由用户验证。
 - **Agent 禁止操作设备**：不得执行 `adb`、`scrcpy`、`fastboot`、`ssh`、`rsync` 等任何连接设备的命令。只有在用户明确说明“设备已就绪，可以 adb 操作”时，才可给出 adb 验证步骤，但仍不得自行执行。
+- **Agent 禁止提交代码**：用户按照需求颗粒度进行代码提交，一般会把整个需求产生的新开发或者补丁一次提交，但会在 CommitMsg 中记录，所以**严禁私自提交代码**。
 - **搜索必须限定范围**：AOSP 项目庞大，搜索前必须先划定目录范围，例如 `frameworks/base/`、`system/`、`device/`、`vendor/`。**严禁整仓无差别搜索**。
 - **禁止无端臆想**：可以联想，但必须有代码、日志、文档或构建规则作为证据支撑。
 - **不修改构建产物**：不要编辑 `out/` 目录下的任何内容。
@@ -29,6 +30,7 @@ U-Boot 和 Kernel 也以软连接的形似连接到 u-boot 和 kernel-x.xx 目�
 - `device/6xyun/`：设备配置目录、BoardConfig、内核配置、分区布局、init rc 和 fstab。
 - `vendor/`：厂商私有实现、HAL 二进制和 vendor 分区内容。
 - `vendor/6xyun/`：**设备厂商目录，适配设备的代码、库以及配套的配置文件等。**
+- `vendor/6xyun/patches/`：**设备厂商补丁目录，原则上不修改上游，如不可避免修改，通过补丁的方式管理。**
 - `external/`：第三方开源库。
 - `prebuilts/`：预编译工具链和二进制，不要手动修改。
 - `build/`：Soong/Make 构建系统配置。

@@ -1,0 +1,78 @@
+diff --git a/drivers/media/platform/rockchip/rkvenc/rkvenc-v4l2.c b/drivers/media/platform/rockchip/rkvenc/rkvenc-v4l2.c
+index d91aa2a7af68..f7402a20a5a7 100644
+--- a/drivers/media/platform/rockchip/rkvenc/rkvenc-v4l2.c
++++ b/drivers/media/platform/rockchip/rkvenc/rkvenc-v4l2.c
+@@ -972,6 +972,63 @@ static int rkvenc_g_parm(struct file *file, void *priv,
+ 	return 0;
+ }
+ 
++/*
++ * 有状态 V4L2 编码客户端（如 v4l2_codec2）在 S_FMT 之后会用 VIDIOC_S_SELECTION
++ * 声明可见矩形，用来表达"协商尺寸里真正要编码的区域"。若驱动不支持该 ioctl，
++ * 客户端会退到 VIDIOC_S_CROP，两者都失败时直接放弃创建编码器。
++ *
++ * 本驱动与硬件都按 S_FMT 协商出的尺寸出流，编码前没有真实的裁剪级。因此这里
++ * 只接受与当前编码尺寸完全一致的可见矩形；更小的矩形会被明确拒绝，避免出现
++ * 声明尺寸与实际码流尺寸不一致的静默错误。
++ */
++static int rkvenc_g_selection(struct file *file, void *priv,
++			      struct v4l2_selection *s)
++{
++	struct rkvenc_ctx *ctx = fh_to_rkvenc_ctx(file->private_data);
++
++	if (!V4L2_TYPE_IS_OUTPUT(s->type))
++		return -EINVAL;
++
++	switch (s->target) {
++	case V4L2_SEL_TGT_CROP:
++	case V4L2_SEL_TGT_CROP_DEFAULT:
++	case V4L2_SEL_TGT_CROP_BOUNDS:
++		if (!ctx->width || !ctx->height)
++			return -EINVAL;
++		s->r.left = 0;
++		s->r.top = 0;
++		s->r.width = ctx->width;
++		s->r.height = ctx->height;
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++static int rkvenc_s_selection(struct file *file, void *priv,
++			      struct v4l2_selection *s)
++{
++	struct rkvenc_ctx *ctx = fh_to_rkvenc_ctx(file->private_data);
++
++	if (!V4L2_TYPE_IS_OUTPUT(s->type))
++		return -EINVAL;
++	if (s->target != V4L2_SEL_TGT_CROP)
++		return -EINVAL;
++	if (!ctx->width || !ctx->height)
++		return -EINVAL;
++
++	if (s->r.left || s->r.top ||
++	    s->r.width != ctx->width || s->r.height != ctx->height) {
++		dev_warn_ratelimited(ctx->dev->dev,
++				     "cropping not supported: %ux%u+%d+%d, coded size %ux%u\n",
++				     s->r.width, s->r.height, s->r.left, s->r.top,
++				     ctx->width, ctx->height);
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
+ static int rkvenc_vidioc_encoder_cmd(struct file *file, void *priv,
+ 				     struct v4l2_encoder_cmd *cmd)
+ {
+@@ -1098,6 +1155,9 @@ static const struct v4l2_ioctl_ops rkvenc_v4l2_ioctl_ops = {
+ 	.vidioc_s_parm = rkvenc_s_parm,
+ 	.vidioc_g_parm = rkvenc_g_parm,
+ 
++	.vidioc_g_selection = rkvenc_g_selection,
++	.vidioc_s_selection = rkvenc_s_selection,
++
+ 	.vidioc_encoder_cmd = rkvenc_vidioc_encoder_cmd,
+ 	.vidioc_try_encoder_cmd = v4l2_m2m_ioctl_try_encoder_cmd,
+ 

@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<!--
+  OrangePi-3B (RK3566) 硬件 H.264 / HEVC 编码器。
+
+  只声明内核 rkvenc 驱动实际具备的能力：
+    - 最大 1920x1080，帧率上限 60；
+    - 输入 NV12/NV12M/ABGR32，H.264 按 16x16 宏块、HEVC 按 64x64 CTU；
+    - 码率上限 40 Mbps（与驱动 BITRATE 控件的上限一致）；
+    - HEVC 的非 IDR 帧要求可见高度大于 64，因此下限声明为 64x96。
+
+  profile/level 与输入输出颜色格式由组件接口自行上报，不在此重复。
+-->
+<MediaCodecs>
+    <Encoders>
+        <MediaCodec name="c2.v4l2.avc.encoder" type="video/avc">
+            <Limit name="size" min="32x32" max="1920x1080" />
+            <Limit name="alignment" value="2x2" />
+            <Limit name="block-size" value="16x16" />
+            <Limit name="blocks-per-second" min="1" max="489600" />
+            <Limit name="bitrate" range="1-40000000" />
+        </MediaCodec>
+        <MediaCodec name="c2.v4l2.hevc.encoder" type="video/hevc">
+            <Limit name="size" min="64x96" max="1920x1080" />
+            <Limit name="alignment" value="2x2" />
+            <Limit name="block-size" value="64x64" />
+            <Limit name="blocks-per-second" min="1" max="30600" />
+            <Limit name="bitrate" range="1-40000000" />
+        </MediaCodec>
+    </Encoders>
+</MediaCodecs>

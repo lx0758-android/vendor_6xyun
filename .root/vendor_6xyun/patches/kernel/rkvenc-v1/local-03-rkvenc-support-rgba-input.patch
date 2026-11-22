@@ -1,0 +1,177 @@
+diff --git a/drivers/media/platform/rockchip/rkvenc/rkvenc-v4l2.c b/drivers/media/platform/rockchip/rkvenc/rkvenc-v4l2.c
+index f7402a20a5a7..d5607f75a501 100644
+--- a/drivers/media/platform/rockchip/rkvenc/rkvenc-v4l2.c
++++ b/drivers/media/platform/rockchip/rkvenc/rkvenc-v4l2.c
+@@ -23,6 +23,7 @@
+ #include <media/v4l2-ctrls.h>
+ #include <media/v4l2-event.h>
+ #include <media/v4l2-ioctl.h>
++
+ #include <media/v4l2-mem2mem.h>
+ #include <media/videobuf2-dma-contig.h>
+ 
+@@ -42,8 +43,9 @@ struct rkvenc_fmt {
+ 	u8 num_planes;
+ };
+ 
+-/* OUTPUT (raw) formats: the engine only understands NV12. */
++/* OUTPUT (raw) formats: NV12/NV12M，或交给硬件 CSC 的 RGBA。 */
+ static const struct rkvenc_fmt rkvenc_output_fmts[] = {
++	{ V4L2_PIX_FMT_ABGR32, 1 },
+ 	{ V4L2_PIX_FMT_NV12, 1 },
+ 	{ V4L2_PIX_FMT_NV12M, 2 },
+ };
+@@ -224,6 +226,10 @@ static u32 rkvenc_output_plane_size(struct rkvenc_ctx *ctx, unsigned int plane)
+ 	u32 bpl = ctx->bytesperline;
+ 	u32 h = ctx->height;
+ 
++	/* RGBA_8888 是单平面 4 字节/像素，色度由硬件 CSC 生成。 */
++	if (ctx->src_fourcc == V4L2_PIX_FMT_ABGR32)
++		return bpl * h;
++
+ 	/* NV12: luma + interleaved chroma share the buffer; the chroma
+ 	 * starts at bpl * h. NV12M: two distinct planes. */
+ 	if (ctx->src_num_planes == 1)
+@@ -496,14 +502,21 @@ static void rkvenc_device_run(void *priv)
+ 	f.src.height = ctx->height;
+ 	f.src.stride[0] = ctx->bytesperline;
+ 	f.src.stride[1] = ctx->bytesperline;
++	f.src.rgb = ctx->src_fourcc == V4L2_PIX_FMT_ABGR32;
++	f.src.rbuv_swap = f.src.rgb;
+ 	f.src.plane[0] = lower_32_bits(
+ 		vb2_dma_contig_plane_dma_addr(&src->vb2_buf, 0));
+-	if (ctx->src_num_planes == 1)
++	if (f.src.rgb) {
++		/* RGB 单平面：色度由硬件 CSC 生成，不使用 ADR_SRC1/2。 */
++		f.src.plane[1] = 0;
++		f.src.plane[2] = 0;
++	} else if (ctx->src_num_planes == 1) {
+ 		f.src.plane[1] = f.src.plane[0] + ctx->bytesperline * ctx->height;
+-	else
++	} else {
+ 		f.src.plane[1] = lower_32_bits(
+ 			vb2_dma_contig_plane_dma_addr(&src->vb2_buf, 1) +
+ 			src->vb2_buf.planes[1].data_offset);
++	}
+ 
+ 	f.bs.base = lower_32_bits(
+ 		vb2_dma_contig_plane_dma_addr(&dst->vb2_buf, 0));
+@@ -810,6 +823,16 @@ static void rkvenc_try_fmt_vid_out(struct rkvenc_ctx *ctx, struct v4l2_format *f
+ 	pix->height = clamp(round_up(pix->height, 2), 16, ctx->dev->max_height);
+ 	pix->num_planes = fmt->num_planes;
+ 
++	if (fmt->fourcc == V4L2_PIX_FMT_ABGR32) {
++		/* Android RGBA_8888：每像素 4 字节，单平面。 */
++		bpl = pix->plane_fmt[0].bytesperline;
++		if (bpl < pix->width * 4)
++			bpl = pix->width * 4;
++		pix->plane_fmt[0].bytesperline = bpl;
++		pix->plane_fmt[0].sizeimage = bpl * pix->height;
++		return;
++	}
++
+ 	bpl = ALIGN(pix->width, 16);
+ 	pix->plane_fmt[0].bytesperline = bpl;
+ 	if (fmt->num_planes == 2) {
+diff --git a/drivers/media/platform/rockchip/rkvenc/rkvenc-vepu541-regs.h b/drivers/media/platform/rockchip/rkvenc/rkvenc-vepu541-regs.h
+index b0cfa5465a71..0dff7e00187b 100644
+--- a/drivers/media/platform/rockchip/rkvenc/rkvenc-vepu541-regs.h
++++ b/drivers/media/platform/rockchip/rkvenc/rkvenc-vepu541-regs.h
+@@ -60,10 +60,30 @@
+ #define   RKVENC_DTRNS_CFG_DSPR_OTSD		BIT(7)
+ 
+ #define RKVENC_SRC_FMT				0x044
++#define   RKVENC_SRC_FMT_RBUV_SWAP		BIT(1)
+ #define   RKVENC_SRC_FMT_CFMT			GENMASK(5, 2)
++#define   RKVENC_SRC_FMT_CFMT_BGRA8888		0
+ #define   RKVENC_SRC_FMT_CFMT_NV12		6
+ #define   RKVENC_SRC_FMT_RANGE			BIT(6)
+ 
++/* RGB -> YUV 转换系数（仅 RGB 输入时有效）。 */
++#define RKVENC_CSC_WGT_Y			0x048
++#define   RKVENC_CSC_WGT_B2Y			GENMASK(8, 0)
++#define   RKVENC_CSC_WGT_G2Y			GENMASK(17, 9)
++#define   RKVENC_CSC_WGT_R2Y			GENMASK(26, 18)
++#define RKVENC_CSC_WGT_U			0x04c
++#define   RKVENC_CSC_WGT_B2U			GENMASK(8, 0)
++#define   RKVENC_CSC_WGT_G2U			GENMASK(17, 9)
++#define   RKVENC_CSC_WGT_R2U			GENMASK(26, 18)
++#define RKVENC_CSC_WGT_V			0x050
++#define   RKVENC_CSC_WGT_B2V			GENMASK(8, 0)
++#define   RKVENC_CSC_WGT_G2V			GENMASK(17, 9)
++#define   RKVENC_CSC_WGT_R2V			GENMASK(26, 18)
++#define RKVENC_CSC_OFST				0x054
++#define   RKVENC_CSC_OFST_V			GENMASK(7, 0)
++#define   RKVENC_CSC_OFST_U			GENMASK(15, 8)
++#define   RKVENC_CSC_OFST_Y			GENMASK(20, 16)
++
+ #define RKVENC_SRC_PROC				0x058
+ #define   RKVENC_SRC_PROC_TXA_EN		BIT(29)
+ 
+diff --git a/drivers/media/platform/rockchip/rkvenc/rkvenc-vepu541.c b/drivers/media/platform/rockchip/rkvenc/rkvenc-vepu541.c
+index d893e9d47bb7..da057ddcfb8c 100644
+--- a/drivers/media/platform/rockchip/rkvenc/rkvenc-vepu541.c
++++ b/drivers/media/platform/rockchip/rkvenc/rkvenc-vepu541.c
+@@ -115,10 +115,14 @@ static void rkvenc_buffers_build(const struct rkvenc_frame *f,
+ {
+ 	const struct rkvenc_src *src = &f->src;
+ 	const struct rkvenc_bs *bs = &f->bs;
++	u32 cfmt = src->rgb ? RKVENC_SRC_FMT_CFMT_BGRA8888 :
++			      RKVENC_SRC_FMT_CFMT_NV12;
++	u32 src_fmt = FIELD_PREP(RKVENC_SRC_FMT_CFMT, cfmt);
+ 
+-	rkvenc_img_l1(img, RKVENC_SRC_FMT,
+-		      FIELD_PREP(RKVENC_SRC_FMT_CFMT,
+-				 RKVENC_SRC_FMT_CFMT_NV12));
++	if (src->rgb && src->rbuv_swap)
++		src_fmt |= RKVENC_SRC_FMT_RBUV_SWAP;
++
++	rkvenc_img_l1(img, RKVENC_SRC_FMT, src_fmt);
+ 	rkvenc_img_l1(img, RKVENC_SRC_PROC, RKVENC_SRC_PROC_TXA_EN);
+ 	rkvenc_img_l1(img, RKVENC_SRC_STRID,
+ 		      FIELD_PREP(RKVENC_SRC_STRID_STRD0, src->stride[0]) |
+@@ -127,6 +131,29 @@ static void rkvenc_buffers_build(const struct rkvenc_frame *f,
+ 	rkvenc_img_l1(img, RKVENC_ADR_SRC1, src->plane[1]);
+ 	rkvenc_img_l1(img, RKVENC_ADR_SRC2, src->plane[2]);
+ 
++	if (src->rgb) {
++		/*
++		 * BT.601 full-range RGB -> limited-range YUV，系数取自 MPP
++		 * vepu_rgb2limit_yuv_cfg_set[0]。
++		 */
++		rkvenc_img_l1(img, RKVENC_CSC_WGT_Y,
++			      FIELD_PREP(RKVENC_CSC_WGT_B2Y, rkvenc_s2u(25, 9)) |
++			      FIELD_PREP(RKVENC_CSC_WGT_G2Y, rkvenc_s2u(129, 9)) |
++			      FIELD_PREP(RKVENC_CSC_WGT_R2Y, rkvenc_s2u(66, 9)));
++		rkvenc_img_l1(img, RKVENC_CSC_WGT_U,
++			      FIELD_PREP(RKVENC_CSC_WGT_B2U, rkvenc_s2u(112, 9)) |
++			      FIELD_PREP(RKVENC_CSC_WGT_G2U, rkvenc_s2u(-74, 9)) |
++			      FIELD_PREP(RKVENC_CSC_WGT_R2U, rkvenc_s2u(-38, 9)));
++		rkvenc_img_l1(img, RKVENC_CSC_WGT_V,
++			      FIELD_PREP(RKVENC_CSC_WGT_B2V, rkvenc_s2u(-18, 9)) |
++			      FIELD_PREP(RKVENC_CSC_WGT_G2V, rkvenc_s2u(-94, 9)) |
++			      FIELD_PREP(RKVENC_CSC_WGT_R2V, rkvenc_s2u(112, 9)));
++		rkvenc_img_l1(img, RKVENC_CSC_OFST,
++			      FIELD_PREP(RKVENC_CSC_OFST_Y, 16) |
++			      FIELD_PREP(RKVENC_CSC_OFST_U, 128) |
++			      FIELD_PREP(RKVENC_CSC_OFST_V, 128));
++	}
++
+ 	if (f->referenced) {
+ 		rkvenc_img_l1(img, RKVENC_ADR_RFPW_H, f->recon.rfp_hdr);
+ 		rkvenc_img_l1(img, RKVENC_ADR_RFPW_B, f->recon.rfp_body);
+diff --git a/drivers/media/platform/rockchip/rkvenc/rkvenc-vepu541.h b/drivers/media/platform/rockchip/rkvenc/rkvenc-vepu541.h
+index 33a13402d0ad..bdf4d6e098fb 100644
+--- a/drivers/media/platform/rockchip/rkvenc/rkvenc-vepu541.h
++++ b/drivers/media/platform/rockchip/rkvenc/rkvenc-vepu541.h
+@@ -24,6 +24,10 @@ struct rkvenc_src {
+ 	u32 stride[2];
+ 	u32 width;
+ 	u32 height;
++	/* RGB 输入：色度由硬件 CSC 生成，plane[1]/[2] 不使用。 */
++	bool rgb;
++	/* Android RGBA_8888 与 VEPU 的 BGRA8888 相差一次 R/B 交换。 */
++	bool rbuv_swap;
+ };
+ 
+ struct rkvenc_bs {

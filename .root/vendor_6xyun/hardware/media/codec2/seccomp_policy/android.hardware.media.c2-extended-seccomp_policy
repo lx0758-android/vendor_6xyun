@@ -1,0 +1,22 @@
+# Codec2 硬件编码服务的附加 seccomp 策略
+#
+# 该文件会与 android.hardware.media.c2-default-seccomp_policy 拼接后一起
+# 交给 minijail（见 frameworks/av/media/module/minijail/minijail.cpp）。
+# 默认策略面向纯 Binder 转发的 Codec2 服务，不含编码线程所需的系统调用。
+
+# V4L2 设备层：V4L2Device::open() 创建 eventfd 用于中断 poll
+#   external/v4l2_codec2/v4l2/V4L2Device.cpp
+eventfd2: 1
+
+# libchrome 的 Android 消息泵：eventfd 唤醒 + timerfd 处理延迟任务 +
+# ALooper 内部 epoll
+#   external/libchrome/base/message_loop/message_pump_android.cc
+timerfd_create: 1
+timerfd_settime: 1
+timerfd_gettime: 1
+epoll_create1: 1
+epoll_ctl: 1
+epoll_pwait: 1
+
+# fd 属性操作（O_NONBLOCK / FD_CLOEXEC 的补设路径）
+fcntl: 1

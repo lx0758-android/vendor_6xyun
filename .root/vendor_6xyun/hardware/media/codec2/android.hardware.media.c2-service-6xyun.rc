@@ -1,0 +1,7 @@
+service vendor.media.c2-6xyun /vendor/bin/hw/android.hardware.media.c2-service-6xyun
+    class hal
+    user mediacodec
+    group camera mediadrm drmrpc
+    ioprio rt 4
+    task_profiles ProcessCapacityHigh
+    interface aidl android.hardware.media.c2.IComponentStore/default

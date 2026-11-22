@@ -1,0 +1,73 @@
+diff --git a/components/EncodeComponent.cpp b/components/EncodeComponent.cpp
+index 65de283..8c6edb2 100644
+--- a/components/EncodeComponent.cpp
++++ b/components/EncodeComponent.cpp
+@@ -154,12 +154,28 @@ std::optional<uint32_t> getVideoFrameStride(VideoPixelFormat format, ui::Size si
+     }
+ 
+     // Android HAL format doesn't have I420, we use YV12 instead and swap the U and V planes when
+-    // converting to NV12. YCBCR_420_888 will allocate NV12 by minigbm.
+-    HalPixelFormat halFormat = (format == VideoPixelFormat::I420) ? HalPixelFormat::YV12
+-                                                                  : HalPixelFormat::YCBCR_420_888;
++    // converting to NV12. YCBCR_420_888 will allocate NV12 by minigbm. RGB formats need an RGBA
++    // allocation so that the returned stride is width * 4.
++    uint32_t halFormat;
++    switch (format) {
++    case VideoPixelFormat::ARGB:
++    case VideoPixelFormat::ABGR:
++    case VideoPixelFormat::XRGB:
++    case VideoPixelFormat::XBGR:
++        // 上游 HalPixelFormat 没有 RGBA 项，直接使用 Android HAL 的
++        // PixelFormat 枚举，语义比裸数字清楚。
++        halFormat = static_cast<uint32_t>(HPixelFormat::RGBA_8888);
++        break;
++    case VideoPixelFormat::I420:
++        halFormat = static_cast<uint32_t>(HalPixelFormat::YV12);
++        break;
++    default:
++        halFormat = static_cast<uint32_t>(HalPixelFormat::YCBCR_420_888);
++        break;
++    }
+ 
+     std::shared_ptr<C2GraphicBlock> block;
+-    status = pool->fetchGraphicBlock(size.width, size.height, static_cast<uint32_t>(halFormat),
++    status = pool->fetchGraphicBlock(size.width, size.height, halFormat,
+                                      C2MemoryUsage(C2MemoryUsage::CPU_READ), &block);
+     if (status != C2_OK) {
+         ALOGE("Failed to fetch graphic block (err=%d)", status);
+diff --git a/components/include/v4l2_codec2/components/VideoEncoder.h b/components/include/v4l2_codec2/components/VideoEncoder.h
+index eeb63c2..2b1dc52 100644
+--- a/components/include/v4l2_codec2/components/VideoEncoder.h
++++ b/components/include/v4l2_codec2/components/VideoEncoder.h
+@@ -25,7 +25,10 @@ public:
+     // Number of buffers on component delays.
+     static constexpr size_t kInputBufferCount = 2;
+     static constexpr size_t kOutputBufferCount = 2;
+-    static constexpr VideoPixelFormat kInputPixelFormat = VideoPixelFormat::NV12;
++    // 优先请求 ARGB：RK3566 的 VEPU541 支持 BGRA8888 输入并由硬件做
++    // RGB->YUV，省掉 HAL 里的 CPU 转换。设备不支持时 configureInputFormat()
++    // 会回退到 preferredInputFormat()（NV12M/NV12）并启用格式转换器。
++    static constexpr VideoPixelFormat kInputPixelFormat = VideoPixelFormat::ARGB;
+ 
+     // The peak bitrate in function of the target bitrate, used when the bitrate mode is VBR.
+     static constexpr uint32_t kPeakBitrateMultiplier = 2u;
+diff --git a/v4l2/V4L2Encoder.cpp b/v4l2/V4L2Encoder.cpp
+index 730827c..91009d1 100644
+--- a/v4l2/V4L2Encoder.cpp
++++ b/v4l2/V4L2Encoder.cpp
+@@ -464,9 +464,14 @@ bool V4L2Encoder::configureInputFormat(VideoPixelFormat inputFormat, uint32_t st
+     ALOG_ASSERT(!mInputQueue->isStreaming());
+     ALOG_ASSERT(!isEmpty(mVisibleSize));
+ 
+-    // First try to use the requested pixel format directly.
++    // First try to use the requested pixel format directly. RGB formats only
++    // have a single-planar variant, so fall back to that when the multi-planar
++    // mapping does not exist.
+     std::optional<struct v4l2_format> format;
+     auto fourcc = Fourcc::fromVideoPixelFormat(inputFormat, false);
++    if (!fourcc) {
++        fourcc = Fourcc::fromVideoPixelFormat(inputFormat, true);
++    }
+     if (fourcc) {
+         format = mInputQueue->setFormat(fourcc->toV4L2PixFmt(), mVisibleSize, 0, stride);
+     }

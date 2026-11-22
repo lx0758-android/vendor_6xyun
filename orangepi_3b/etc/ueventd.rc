@@ -1,0 +1,6 @@
+# V4L2 视频设备节点
+#
+# ueventd 默认权限是 0600 root root。Codec2 硬件编码服务以 mediacodec 用户
+# 运行，属组包含 camera，需要通过 /dev/video* 打开 rkvenc 的 M2M 节点。
+# 平台已把 /dev/video[0-9]* 标为 video_device，这里只补权限。
+/dev/video*   0660   system   camera
