@@ -1,3 +1,23 @@
+From: 6xyun <6xyun@localhost>
+Subject: [PATCH] v4l2-encoder: accept RGBA input directly on VEPU541
+
+RK3566 的 rkvenc(VEPU541) 驱动已经支持 ABGR32 单平面输入（硬件 CSC 生成
+色度），但 v4l2_codec2 默认把输入协商成 NV12，走 libyuv 在 CPU 上做 RGBA→NV12
+转换，1080p 下占用明显。本补丁让编码器优先协商 RGB/RGBA：
+
+- `kInputPixelFormat` 改为 ARGB，优先请求 RGBA 输入；
+- `getVideoFrameStride()` 对 RGB 格式按 `HPixelFormat::RGBA_8888` 分配探针
+  block，使 S_FMT 的 bytesperline 与真实 RGBA 缓冲匹配；
+- `configureInputFormat()` 在多平面映射失败后尝试单平面映射。
+
+驱动不支持 RGB 时会回退到 `preferredInputFormat()`（NV12M/NV12）并启用
+FormatConverter，功能不受影响。
+
+注意：minigbm 的 dumb buffer 会把宽度按 64 像素对齐，因此 `width * 4` 只在宽度
+是 64 的倍数时等于真实 stride；非 64 对齐宽度下的 plane size 由
+`0003-v4l2-encoder-plane-size.patch` 处理。
+
+---
 diff --git a/components/EncodeComponent.cpp b/components/EncodeComponent.cpp
 index 65de283..8c6edb2 100644
 --- a/components/EncodeComponent.cpp

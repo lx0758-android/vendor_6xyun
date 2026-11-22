@@ -1,0 +1,90 @@
+From: 6x <lx0758@qq.com>
+Subject: [PATCH] drm/bridge: dw-hdmi: ignore HPD low while the PHY is powered off
+
+屏幕熄灭后 HDMI 会被内核误报一次“拔线”，进而在用户态看到
+`Detaching connector HDMI-A-1` / `Attaching connector HDMI-A-1`，
+HWC 每次熄屏都会重建一次 display（HWC display id 递增），偶发情况下
+重建后的显示管线会卡死，表现为亮屏后 HDMI 一直黑屏、必须拔插线材才恢复。
+
+原因：`dw_hdmi_bridge_atomic_disable()` 会置 `hdmi->disabled = true` 并
+调用 `dw_hdmi_update_power()` 关掉 PHY，而 HPD / RX_SENSE 比较器位于 PHY
+内部。PHY 掉电后 `HDMI_PHY_STAT0` 恒为 0，线程中断处理按原逻辑就会走到
+
+    if (!(phy_stat & (HDMI_PHY_HPD | HDMI_PHY_RX_SENSE)))
+            status = connector_status_disconnected;
+
+上报一次假的 plugout；随后 `dw_hdmi_setup_rx_sense()` 还会把
+`hdmi->rxsense` 清成 false，导致下一次 `atomic_enable` 时
+`dw_hdmi_update_power()` 以 DRM_FORCE_OFF 处理、PHY 不上电，只能等下一次
+HPD 边沿（拔插）才能恢复。
+
+修复：桥处于 disabled 状态且 HPD 读到低电平时，不改变软件连接状态
+（不上报 plugout、不清 rxsense），只照常应答中断；等下一次
+`atomic_enable` 时 PHY 上电，再按实际电平判定。
+
+限制（可接受）：在屏幕熄灭期间真正拔掉线材不会被立即上报，需等到下次
+亮屏或下一次 HPD 边沿；这类产品形态下“熄屏不因显示器进入待机而摘屏”
+比“熄屏时立刻感知拔线”更重要。
+
+验证：
+1. 反复熄屏/亮屏，`logcat -s drmhwc:*` 中不再出现 HDMI-A-1 的
+   `Detaching` / `Attaching`，`dumpsys SurfaceFlinger` 里 HDMI 的
+   HWC display id 保持不变；
+2. 亮屏后 HDMI 正常出图，无需拔插；
+3. 熄屏时拔线再亮屏：HDMI 不再出图（连接器状态在下次探测时更新）。
+
+---
+diff --git a/drivers/gpu/drm/bridge/synopsys/dw-hdmi.c b/drivers/gpu/drm/bridge/synopsys/dw-hdmi.c
+index d2d5978268de..b7240a6cf83a 100644
+--- a/drivers/gpu/drm/bridge/synopsys/dw-hdmi.c
++++ b/drivers/gpu/drm/bridge/synopsys/dw-hdmi.c
+@@ -3124,21 +3124,36 @@ static irqreturn_t dw_hdmi_irq(int irq, void *dev_id)
+ 	 * ask the source to re-read the EDID.
+ 	 */
+ 	if (intr_stat & HDMI_IH_PHY_STAT0_HPD) {
+-		dw_hdmi_setup_rx_sense(hdmi,
+-				       phy_stat & HDMI_PHY_HPD,
+-				       phy_stat & HDMI_PHY_RX_SENSE);
+-
+-		if ((phy_stat & (HDMI_PHY_RX_SENSE | HDMI_PHY_HPD)) == 0) {
+-			mutex_lock(&hdmi->cec_notifier_mutex);
+-			cec_notifier_phys_addr_invalidate(hdmi->cec_notifier);
+-			mutex_unlock(&hdmi->cec_notifier_mutex);
+-		}
++		/*
++		 * While the bridge is disabled the PHY is powered down, and the
++		 * HPD/RX_SENSE comparators live in the PHY: HDMI_PHY_STAT0 then
++		 * reads 0 no matter whether the sink is still connected. Acting
++		 * on that reading makes the display stack tear the connector
++		 * down on every screen-off and rediscover it only after the PHY
++		 * is powered again, which surfaces as "HDMI must be replugged
++		 * after resume". Keep the software connection state (including
++		 * rxsense) untouched in this window and let the next enable
++		 * sample the sink again.
++		 */
++		if (hdmi->disabled && !(phy_stat & HDMI_PHY_HPD)) {
++			dev_dbg(hdmi->dev, "HPD low while PHY is off, ignored\n");
++		} else {
++			dw_hdmi_setup_rx_sense(hdmi,
++					       phy_stat & HDMI_PHY_HPD,
++					       phy_stat & HDMI_PHY_RX_SENSE);
++
++			if ((phy_stat & (HDMI_PHY_RX_SENSE | HDMI_PHY_HPD)) == 0) {
++				mutex_lock(&hdmi->cec_notifier_mutex);
++				cec_notifier_phys_addr_invalidate(hdmi->cec_notifier);
++				mutex_unlock(&hdmi->cec_notifier_mutex);
++			}
+ 
+-		if (phy_stat & HDMI_PHY_HPD)
+-			status = connector_status_connected;
++			if (phy_stat & HDMI_PHY_HPD)
++				status = connector_status_connected;
+ 
+-		if (!(phy_stat & (HDMI_PHY_HPD | HDMI_PHY_RX_SENSE)))
+-			status = connector_status_disconnected;
++			if (!(phy_stat & (HDMI_PHY_HPD | HDMI_PHY_RX_SENSE)))
++				status = connector_status_disconnected;
++		}
+ 	}
+ 
+ 	if (status != connector_status_unknown) {

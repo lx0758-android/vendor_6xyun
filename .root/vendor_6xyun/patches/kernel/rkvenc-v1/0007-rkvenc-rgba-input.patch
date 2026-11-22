@@ -1,3 +1,19 @@
+From: 6xyun <6xyun@localhost>
+Subject: [PATCH] rkvenc: support RGBA (ABGR32) input with hardware CSC
+
+声明 V4L2_PIX_FMT_ABGR32 并配置 VEPU541 的 RGB→YUV CSC，让编码器直接接受
+RGBA_8888 单平面输入。此前 Codec2 用 libyuv 在 CPU 上转 NV12，1024x768 下
+HAL 线程占满一个核；改为零拷贝后 CPU 接近 0。
+
+- OUTPUT 格式表增加 ABGR32（单平面），try_fmt 按 4 字节/像素设置 stride/sizeimage；
+- output_plane_size 对 ABGR32 返回 bpl * h（色度由硬件 CSC 生成）；
+- device_run 填 rgb/rbuv_swap，不使用 ADR_SRC1/2；
+- vepu541 写 SRC_FMT 的 BGRA8888 + R/B-UV swap，并配置 CSC 权重与偏移。
+
+注意：真实跨度以 S_FMT 协商出的 bytesperline 为准。minigbm 的 dumb buffer 会把
+宽度按 64 像素对齐，800 等非 64 对齐宽度由 v4l2_codec2 的 plane size 补丁配套处理。
+
+---
 diff --git a/drivers/media/platform/rockchip/rkvenc/rkvenc-v4l2.c b/drivers/media/platform/rockchip/rkvenc/rkvenc-v4l2.c
 index f7402a20a5a7..d5607f75a501 100644
 --- a/drivers/media/platform/rockchip/rkvenc/rkvenc-v4l2.c

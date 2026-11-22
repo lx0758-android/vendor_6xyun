@@ -1,0 +1,42 @@
+From: 6xyun <6xyun@localhost>
+Subject: [PATCH] cros_gralloc: drop DRM master after opening a card node
+
+cros_gralloc 的 init_try_nodes() 在找不到可用 render 节点时会退到 card
+节点。内核在第一个打开 card 节点的进程上隐式调用 drm_master_open() ->
+drm_new_set_master()，让该进程成为 DRM master。
+
+gralloc 只需要 DRM_RENDER_ALLOW 的 dumb buffer / PRIME 接口，不需要 master；
+但它一旦持有 master，drm_hwcomposer 的 drmSetMaster() 会因为 dev->master
+非空返回 -EBUSY，最终 DrmDevice::Init() 返回 -EACCES，HWC 进入 headless
+模式，屏幕始终黑屏。
+
+同一仓库的 minigbm_helpers.c 已在 primary 节点回退路径里做过同样的处理，
+这里把相同逻辑补到 cros_gralloc 自己的节点探测逻辑中。
+
+---
+diff --git a/cros_gralloc/cros_gralloc_driver.cc b/cros_gralloc/cros_gralloc_driver.cc
+index 706dee9..62f569c 100644
+--- a/cros_gralloc/cros_gralloc_driver.cc
++++ b/cros_gralloc/cros_gralloc_driver.cc
+@@ -110,8 +110,20 @@ static struct driver *init_try_node(int idx, char const *str)
+ 		return NULL;
+ 
+ 	drv = drv_create(fd, NULL);
+-	if (!drv)
++	if (!drv) {
+ 		close(fd);
++		return NULL;
++	}
++
++	/*
++	 * Opening a primary node implicitly makes this file the DRM master
++	 * (drm_master_open() in the kernel).  Gralloc does not need master
++	 * access, and holding it prevents the real compositor (hwcomposer)
++	 * from doing modesets.  Drop it, exactly like minigbm_helpers.c does
++	 * for its own primary-node fallback.
++	 */
++	if (idx < DRM_RENDER_NODE_START && drmIsMaster(fd))
++		drmDropMaster(fd);
+ 
+ 	return drv;
+ }

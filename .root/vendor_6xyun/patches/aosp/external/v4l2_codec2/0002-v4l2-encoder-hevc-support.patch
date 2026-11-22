@@ -1,3 +1,22 @@
+From: 6xyun <6xyun@localhost>
+Subject: [PATCH] v4l2-encoder: add c2.v4l2.hevc.encoder component
+
+驱动侧 rkvenc 已完整支持 HEVC（V4L2_PIX_FMT_HEVC、HEVC 控制项、VPS/SPS/PPS
+生成与参数集拼接），本补丁补用户态：
+
+- 新增 `HEVC.h`：`isHEVCProfile()` 与 VPS/SPS/PPS NAL type 常量；
+- `EncodeHelpers`：`c2LevelToV4L2HevcLevel()`、`extractCSDInfoHEVC()`；
+- `EncodeInterface`：HEVC 分支（`video/hevc`、Main profile、level 到 5.2）；
+- `EncodeComponent`：CSD 按 profile 分派到 HEVC 提取，HEVC 也提取 CSD；
+- `V4L2ComponentCommon` / `V4L2ComponentStore`：注册 `c2.v4l2.hevc.encoder`；
+- `V4L2Encoder`：`configureH265()`、HEVC profile 映射、HEVC 控件；
+- `V4L2EncodeComponent`：HEVC 的 CSD 提取与 level 转换。
+
+HEVC 的 CSD 是 VPS(32) + SPS(33) + PPS(34)，每个 NAL 前带 4 字节起始码。驱动
+通过 `V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR` 在每个 IDR 前拼接参数集，
+用户态不再缓存和注入。
+
+---
 diff --git a/common/EncodeHelpers.cpp b/common/EncodeHelpers.cpp
 index c1a9425..9f82a73 100644
 --- a/common/EncodeHelpers.cpp

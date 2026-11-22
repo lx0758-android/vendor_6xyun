@@ -1,0 +1,25 @@
+// OrangePi-3B (RK3566) 设备侧 recovery UI
+//
+// 800x480 下默认布局放不下全部菜单（标题 4 行 + 13 项 + 帮助 > 480px），
+// 因此通过 TARGET_RECOVERY_UI_LIB 提供设备侧实现：标题压到 2 行、
+// 菜单按真实剩余高度计算并开启滚动。
+//
+// 注意：本模块是链进 recovery 二进制的静态库（最终在 vendor_boot ramdisk），
+// 不是 /vendor 分区内容，因此不需要 vendor: true；模块名必须与
+// device/6xyun/orangepi_3b/BoardConfig.mk 的 TARGET_RECOVERY_UI_LIB 一致，
+// 且本目录及其父目录都不得声明 soong_namespace，否则裸模块名无法解析。
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_library_static {
+    name: "librecovery_ui_orangepi_3b",
+    recovery_available: true,
+    srcs: [
+        "recovery_ui.cpp",
+    ],
+    shared_libs: [
+        "librecovery_ui",
+    ],
+}

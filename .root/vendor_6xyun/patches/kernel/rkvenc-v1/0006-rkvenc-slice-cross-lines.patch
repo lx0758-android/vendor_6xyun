@@ -1,3 +1,13 @@
+From: 6xyun <6xyun@localhost>
+Subject: [PATCH] rkvenc: enable H.264 slice cross-line chroma prediction
+
+驱动漏写 reg023（0x05c）的 sli_crs_en（bit31），而 MPP 在公共初始化里无条件置 1。
+
+该位为 0 时，H.264 色度 DC 预测在宏块行边界不按左/上邻居规则连续，上一行的色度
+DC 被错误带入下一行并逐行累积，最终饱和到 255；亮度块结构不同，受影响很小。
+表现为画面偏品红加乱码。补上后与 MPP 一致，颜色正常。
+
+---
 diff --git a/drivers/media/platform/rockchip/rkvenc/rkvenc-vepu541-h264.c b/drivers/media/platform/rockchip/rkvenc/rkvenc-vepu541-h264.c
 index faa25ef6ebfc..6503d54ca328 100644
 --- a/drivers/media/platform/rockchip/rkvenc/rkvenc-vepu541-h264.c

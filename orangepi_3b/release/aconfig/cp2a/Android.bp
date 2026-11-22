@@ -1,0 +1,14 @@
+// 本产品对 cp2a 的 aconfig 值追加集。
+//
+// 模块名（aconfig_value_set-6xyun-cp2a）由 release_configs/cp2a.textproto 引用。
+// 命名规则来自 build/soong/aconfig/aconfig_value_set.go：
+// 子目录里 aconfig_values 模块名必须是
+//   <aconfig_value_set 名中的 "aconfig_value_set" 换成 "aconfig-values">-<包名>-all
+// 且子目录名必须是包名。
+
+aconfig_value_set {
+    name: "aconfig_value_set-6xyun-cp2a",
+    srcs: [
+        "*/Android.bp",
+    ],
+}

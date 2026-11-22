@@ -176,7 +176,13 @@ PRODUCT_VENDOR_PROPERTIES += \
 
 PRODUCT_PROPERTY_OVERRIDES += \
     ro.opengles.version=196609 \
-    ro.sf.lcd_density=240
+    ro.sf.lcd_density=160
+
+# 7 寸 800x480 面板的 per-display 密度。display_port_<n> 的 n 必须与
+# `dumpsys SurfaceFlinger --display-id` 中 DSI 的 port 一致；不一致时
+# 重命名该文件。ro.sf.lcd_density 只作为内部屏回退。
+PRODUCT_COPY_FILES += \
+    device/6xyun/orangepi_3b/etc/displayconfig/display_port_0.xml:$(TARGET_COPY_OUT_VENDOR)/etc/displayconfig/display_port_0.xml
 
 # Panfrost 提供 GLES 3.1；同时声明 Android Extension Pack 特性
 PRODUCT_COPY_FILES += \

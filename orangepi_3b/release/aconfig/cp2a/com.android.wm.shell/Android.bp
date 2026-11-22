@@ -1,0 +1,7 @@
+aconfig_values {
+    name: "aconfig-values-6xyun-cp2a-com.android.wm.shell-all",
+    package: "com.android.wm.shell",
+    srcs: [
+        "*_flag_values.textproto",
+    ],
+}

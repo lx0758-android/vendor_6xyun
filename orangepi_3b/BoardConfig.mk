@@ -75,10 +75,23 @@ BOARD_DO_NOT_STRIP_VENDOR_RAMDISK_MODULES := true
 # ---------------------------------------------------------------------------
 BOARD_VENDOR_BOOTIMAGE_PARTITION_SIZE := 67108864 # 64 MiB
 BOARD_MOVE_RECOVERY_RESOURCES_TO_VENDOR_BOOT := true
+# recovery 的 minui 只支持 4 字节像素：gr_clear()/gr_blit()/gr_text() 都按
+# uint32_t 逐像素写入（bootable/recovery/minui/graphics.cpp），而
+# GRSurfaceDrm 在未指定格式时回落到 DRM_FORMAT_RGB565（2 字节/像素），
+# gr_clear() 每行写 4 字节/像素、总量翻倍，越过 dumb buffer 映射末尾后写入
+# 相邻只读页并触发 SIGSEGV，表现为 recovery / fastbootd 起不来（还没进到
+# fastbootd 就崩，dmesg 里只有 init 报 SIGSEGV）。该变量由
+# build/make/core/sysprop_config.mk 转成 ro.minui.pixel_format 并写进
+# prop.default；BGRA_8888 与 gr_color() 的 ARGB8888 字节序一致。
+TARGET_RECOVERY_PIXEL_FORMAT := BGRA_8888
 BOARD_INCLUDE_DTB_IN_BOOTIMG := true
 # 恢复环境与正常启动共用同一份分区表，构建时安装为 /etc/recovery.fstab。
 # 缺失时 recovery 会因 fstab.empty() 断言中止，fastbootd 也就起不来。
 TARGET_RECOVERY_FSTAB := device/6xyun/orangepi_3b/etc/fstab.orangepi_3b
+# 800x480 下默认布局放不下全部菜单（标题 4 行 + 13 项 + 帮助 > 480px），
+# 用设备侧 UI：标题压到 2 行、菜单按真实剩余高度计算并开启滚动。
+# 模块实现见 vendor/6xyun/bootable/recovery/。
+TARGET_RECOVERY_UI_LIB := librecovery_ui_orangepi_3b
 
 # ---------------------------------------------------------------------------
 # 设备树与设备树叠加

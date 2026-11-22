@@ -1,3 +1,15 @@
+From: 6xyun <6xyun@localhost>
+Subject: [PATCH] rkvenc: support VIDIOC_S_SELECTION / VIDIOC_S_CROP for codec2
+
+有状态 V4L2 编码客户端（v4l2_codec2）在 S_FMT 之后会用 VIDIOC_S_SELECTION 声明
+可见矩形，失败后再退到 VIDIOC_S_CROP；驱动两者都不支持时，编码器创建直接失败
+（Failed to crop to specified visible rectangle）。
+
+驱动与硬件都按 S_FMT 协商出的尺寸出流，没有真实的裁剪级。本补丁补上
+g_selection / s_selection，只接受与协商尺寸完全一致的矩形；更小的矩形明确
+拒绝，避免出现"声明尺寸与实际码流尺寸不一致"的静默错误。
+
+---
 diff --git a/drivers/media/platform/rockchip/rkvenc/rkvenc-v4l2.c b/drivers/media/platform/rockchip/rkvenc/rkvenc-v4l2.c
 index d91aa2a7af68..f7402a20a5a7 100644
 --- a/drivers/media/platform/rockchip/rkvenc/rkvenc-v4l2.c

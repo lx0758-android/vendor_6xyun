@@ -7,6 +7,22 @@
     <bool name="config_useAutoSuspend">false</bool>
 
     <!--
+        本机没有物理导航键，AOSP 默认值（false）会让 SystemUI 不创建导航栏。
+        保留导航栏创建以作为 Taskbar 不可用时的回退。
+    -->
+    <bool name="config_showNavigationBar">true</bool>
+
+    <!--
+        导航模式：0=三键，1=双键，2=全手势。
+        本产品使用全手势 + Tiny Taskbar（手机形态的 Taskbar），
+        因为 SystemUI 只有在手势模式下才允许手机用 Taskbar 顶替导航栏，
+        三键模式与 Taskbar 的组合在 AOSP 中没有任何一侧会去绘制。
+        该值与 SystemUI 的 NavigationModeController 及 Launcher 的
+        NavigationMode 判据同源，都是读这个资源。
+    -->
+    <integer name="config_navBarInteractionMode">2</integer>
+
+    <!--
         设计规格：启用 Doze（device idle）。熄屏后按 light idle → deep idle
         逐级收敛后台活动；本机无电池，充电状态不会阻止进入 idle。
     -->

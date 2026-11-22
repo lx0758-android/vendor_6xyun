@@ -1,0 +1,55 @@
+From: 6xyun <6xyun@localhost>
+Subject: [PATCH] v4l2-encoder: use the S_FMT-negotiated plane size for single-planar input
+
+单平面输入路径原来用 allocationSize(format, codedSize) 计算 plane size，
+它假设 stride = width * bytes-per-pixel。
+
+minigbm 的 dumb buffer 分配会把宽度按 64 像素对齐（drv_helpers.c 的
+MESA_LLVMPIPE_TILE_SIZE），所以宽度不是 64 的倍数时真实 pitch 更大。
+例如 800x480 RGBA：真实 pitch = ALIGN(800,64)*4 = 3328，而紧凑布局给出
+3200*480 = 1536000。rkvenc 以 S_FMT 协商出的 bytesperline=3328 计算
+min_length = 1597440，videobuf2 在 __prepare_dmabuf() 里发现 plane length
+小于 min_length，直接返回 -EINVAL，编码器第一帧就失败。
+
+1024/1920 等 64 对齐的宽度不会暴露这个问题，因此此前只在 800x480 面板上
+出现。改用 mInputLayout->mPlanes[0].mSize（来自 S_FMT 的 sizeimage）与紧凑
+大小中的较大值作为 plane size，bytesused 仍保持实际数据长度。
+
+---
+--- a/v4l2/V4L2Encoder.cpp
++++ b/v4l2/V4L2Encoder.cpp
+@@ -8,6 +8,7 @@
+ #include <v4l2_codec2/v4l2/V4L2Encoder.h>
+ 
+ #include <stdint.h>
++#include <algorithm>
+ #include <optional>
+ #include <vector>
+ 
+@@ -861,6 +862,15 @@
+         ALOG_ASSERT(!planes.empty());
+         // If the input format is single-planar, then we only submit one buffer which contains
+         // all the color planes.
++        //
++        // Use the plane size negotiated through S_FMT instead of a tightly packed
++        // allocationSize(format, codedSize): minigbm's dumb-buffer allocation aligns the buffer
++        // width to 64 pixels, so for widths that are not a multiple of 64 the real pitch is
++        // larger than width * bytes-per-pixel. Using the packed size makes the plane smaller than
++        // the driver's minimum length, and videobuf2 rejects the buffer with -EINVAL.
++        size_t planeSize = std::max(
++                ::base::checked_cast<size_t>(mInputLayout->mPlanes[0].mSize),
++                allocationSize(format, mInputLayout->mCodedSize));
+         size_t bytesUsed = allocationSize(format, mInputLayout->mCodedSize);
+ 
+         // TODO(crbug.com/901264): The way to pass an offset within a DMA-buf is not defined
+@@ -868,8 +878,9 @@
+         // right interface, including any necessary validation and potential alignment.
+         buffer->setPlaneDataOffset(0, planes[0].mOffset);
+         bytesUsed += planes[0].mOffset;
++        planeSize += planes[0].mOffset;
+         // Workaround: filling length should not be needed. This is a bug of videobuf2 library.
+-        buffer->setPlaneSize(0, bytesUsed);
++        buffer->setPlaneSize(0, planeSize);
+         buffer->setPlaneBytesUsed(0, bytesUsed);
+         // We only have one memory plane so we shall submit only one FD. The others are duplicates
+         // of the first one anyway.

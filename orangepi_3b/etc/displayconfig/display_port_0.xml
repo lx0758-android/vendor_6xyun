@@ -1,0 +1,16 @@
+<!--
+  DSI internal display (Raspberry Pi 7" panel, 800x480).
+
+  The filename suffix must match the port reported for the DSI display by
+  "dumpsys SurfaceFlinger" (HWC port = drm index << 5 | connector index).
+  If the DSI port is not 0, rename this file accordingly.
+-->
+<displayConfiguration>
+    <densityMapping>
+        <density>
+            <height>480</height>
+            <width>800</width>
+            <density>160</density>
+        </density>
+    </densityMapping>
+</displayConfiguration>

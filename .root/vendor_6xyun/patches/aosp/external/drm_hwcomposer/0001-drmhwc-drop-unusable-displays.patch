@@ -1,0 +1,201 @@
+From: 6xyun <6xyun@localhost>
+Subject: [PATCH] drmhwc: drop physical displays that failed to initialize
+
+设备从 HPD 抖动中恢复时，drm_hwcomposer 会把一块"永远无法出图"的屏上报给
+SurfaceFlinger，本补丁消除这个状态。
+
+现象与成因（RK3566 + HDMI，实测）：
+
+1. `ResourceManager::UpdateFrontendDisplays()` 已经为连接器刷新过一次模式，
+   `HwcDisplayConfigs::Init()` 又 probe 了一次。若热插拔在两次 probe 之间抖动，
+   第二次 probe 会拿到 0 个模式，`Init()` 失败；
+2. 而 `HwcDisplayConfigs::Init()` 一开始就调用 `GenFakeMode(0, 0)`，失败后
+   `hwc_configs` 里只剩 1024x768/SYSTEM 的占位模式（HEADLESS-MODE）；
+3. `HwcDisplay::SetPipeline()` 只打印一条错误，仍然向客户端上报
+   `kConnected`。SurfaceFlinger 于是得到一块只有 1024x768 假模式的 HDMI 屏；
+4. 这块屏从未成功做过 modeset，`DrmAtomicStateManager::whole_display_rect_`
+   一直是空的（它只在 `args.display_mode` 提交成功后赋值）。client target 层
+   没有显式 display_frame，`DrmPlane::AtomicSetState()` 直接返回 -EINVAL，
+   每帧都失败：
+
+       AtomicSetState: Invalid display frame or source crop
+       Composite failed for pipeline HDMI-A-1
+       Failed to commit pset ret=-22
+
+   结果是 HDMI 永远黑屏，并伴随 SurfaceFlinger 每帧重试的日志刷屏。
+
+改动：
+
+- `HwcDisplayConfigs::Init()`：连接器已有模式时不再重复 probe，只在为空时
+  才 `UpdateModes()`，从根上消除"两次 probe 之间抖动"的竞态；
+- `HwcDisplay::SetPipeline()`：`Init()` 失败时清理管线、向客户端上报
+  `kDisconnected` 并返回 false。主显示（kPrimaryDisplay）例外，仍保持存在；
+- `DrmHwc::BindDisplay()`：`SetPipeline()` 失败时回滚，不记录
+  `display_handles_`，并按需销毁刚创建的显示对象；
+- `ResourceManager::UpdateFrontendDisplays()`：`BindDisplay()` 失败时不写入
+  `attached_pipelines_`，连接器保持"未绑定"，下一次热插拔事件会自动重试。
+
+效果：遇到 HPD 抖动时最多丢掉这一次绑定，下一次事件重新探测；不会再出现
+"屏在那里但永远不出图、且每帧 -EINVAL"的状态。
+
+验证方式：插拔 HDMI / 显示器断电再上电反复若干次，`dumpsys SurfaceFlinger`
+中 HDMI 屏要么是真实 EDID 模式（1920x1080 等），要么干脆不出现；不应再出现
+`1024x768 hdrOutputType=SYSTEM` 的占位模式，也不应再有
+`Invalid display frame or source crop`。
+
+---
+diff --git a/drm/DrmHwc.cpp b/drm/DrmHwc.cpp
+index c954e28..52708e5 100644
+--- a/drm/DrmHwc.cpp
++++ b/drm/DrmHwc.cpp
+@@ -123,17 +123,25 @@ bool DrmHwc::BindDisplay(std::shared_ptr<DrmDisplayPipeline> pipeline) {
+     disp_handle = ++last_display_handle_;
+   }
+ 
++  bool created = false;
+   if (displays_.count(disp_handle) == 0) {
+     auto disp = std::make_unique<HwcDisplay>(disp_handle,
+                                              /* is_virtual */ false, this);
+     displays_[disp_handle] = std::move(disp);
++    created = true;
+   }
+ 
+   ALOGI("Attaching pipeline '%s' to the display #%d%s",
+         pipeline->connector->Get()->GetName().c_str(), (int)disp_handle,
+         disp_handle == kPrimaryDisplay ? " (Primary)" : "");
+ 
+-  displays_[disp_handle]->SetPipeline(pipeline);
++  if (!displays_[disp_handle]->SetPipeline(pipeline)) {
++    /* Keep the connector unattached so the next hotplug event can retry. */
++    if (created) {
++      displays_.erase(disp_handle);
++    }
++    return false;
++  }
+   display_handles_[pipeline] = disp_handle;
+ 
+   return true;
+diff --git a/drm/ResourceManager.cpp b/drm/ResourceManager.cpp
+index defec12..fb55c46 100644
+--- a/drm/ResourceManager.cpp
++++ b/drm/ResourceManager.cpp
+@@ -164,8 +164,15 @@ void ResourceManager::UpdateFrontendDisplays() {
+                  "Failed to create pipeline for connector %s",
+                  conn->GetName().c_str());
+         if (pipeline) {
+-          frontend_interface_->BindDisplay(pipeline);
+-          attached_pipelines_[conn] = std::move(pipeline);
++          if (frontend_interface_->BindDisplay(pipeline)) {
++            attached_pipelines_[conn] = std::move(pipeline);
++          } else {
++            /* Leave the connector unattached, so the next hotplug event
++             * retries the bind instead of exposing a display that can
++             * never be committed. */
++            ALOGE("Failed to attach connector %s",
++                  conn->GetName().c_str());
++          }
+         }
+       } else {
+         auto &pipeline = attached_pipelines_[conn];
+diff --git a/hwc/HwcDisplay.cpp b/hwc/HwcDisplay.cpp
+index 7f3b7ee..ec43e4f 100644
+--- a/hwc/HwcDisplay.cpp
++++ b/hwc/HwcDisplay.cpp
+@@ -649,21 +649,42 @@ bool HwcDisplay::GetDisplayEnabled() const {
+   return GetPipe().atomic_commit_sink->IsActive();
+ }
+ 
+-void HwcDisplay::SetPipeline(std::shared_ptr<DrmDisplayPipeline> pipeline) {
++bool HwcDisplay::SetPipeline(std::shared_ptr<DrmDisplayPipeline> pipeline) {
+   Deinit();
+ 
+   pipeline_ = std::move(pipeline);
+ 
+-  if (pipeline_ != nullptr || handle_ == kPrimaryDisplay) {
+-    bool success = Init();
+-    ALOGE_IF(!success, "Failed to init HwcDisplay after setting pipeline.");
+-    hwc_->ScheduleHotplugEvent(handle_, DrmHwc::kConnected);
+-    if (pipeline_) {
+-      LogModesOnHotplug();
+-    }
+-  } else {
++  if (pipeline_ == nullptr && handle_ != kPrimaryDisplay) {
+     hwc_->ScheduleHotplugEvent(handle_, DrmHwc::kDisconnected);
++    return true;
++  }
++
++  if (!Init()) {
++    ALOGE("Failed to init display #%d", int(handle_));
++    Deinit();
++    /*
++     * A physical display fails to initialize when the connector reports no
++     * modes (it was probed while hotplug was bouncing), or when the initial
++     * modeset is rejected.  Advertising it as connected would only give the
++     * client the placeholder mode from HwcDisplayConfigs::GenFakeMode(),
++     * which can never be committed: every frame would be rejected with
++     * -EINVAL and the display would never produce an image.  Drop the
++     * pipeline and report the display as disconnected instead; the next
++     * hotplug event retries the bind.
++     */
++    if (handle_ != kPrimaryDisplay) {
++      pipeline_.reset();
++      hwc_->ScheduleHotplugEvent(handle_, DrmHwc::kDisconnected);
++      return false;
++    }
++    /* The primary display has to stay present even if it failed to init. */
+   }
++
++  hwc_->ScheduleHotplugEvent(handle_, DrmHwc::kConnected);
++  if (pipeline_) {
++    LogModesOnHotplug();
++  }
++  return true;
+ }
+ 
+ void HwcDisplay::Deinit() {
+diff --git a/hwc/HwcDisplay.h b/hwc/HwcDisplay.h
+index efbeb49..8389282 100644
+--- a/hwc/HwcDisplay.h
++++ b/hwc/HwcDisplay.h
+@@ -96,8 +96,11 @@ class HwcDisplay : public ICompositorDisplay {
+   void SetColorTransformMatrix(
+       const std::array<float, 16> &color_transform_matrix);
+ 
+-  /* SetPipeline should be carefully used only by DrmHwcTwo hotplug handlers */
+-  void SetPipeline(std::shared_ptr<DrmDisplayPipeline> pipeline);
++  /* SetPipeline should be carefully used only by DrmHwcTwo hotplug handlers.
++   * Returns false when a physical display could not be initialized; the
++   * pipeline has been dropped and the display reports itself as
++   * disconnected in that case. */
++  bool SetPipeline(std::shared_ptr<DrmDisplayPipeline> pipeline);
+ 
+   bool TestComposition(
+       CompositionPlanner::ValidatedComposition &composition) const override;
+diff --git a/hwc/HwcDisplayConfigs.cpp b/hwc/HwcDisplayConfigs.cpp
+index 027ad92..10fcd12 100644
+--- a/hwc/HwcDisplayConfigs.cpp
++++ b/hwc/HwcDisplayConfigs.cpp
+@@ -88,11 +88,18 @@ bool HwcDisplayConfigs::Init(DrmConnector &connector) {
+   // real modes from the connector.
+   GenFakeMode(0, 0);
+ 
+-  // Probe the connector for modes (IOCTL).
+-  auto ret = connector.UpdateModes();
+-  if (ret != 0) {
+-    ALOGE("Failed to update display modes %d", ret);
+-    return false;
++  // The resource manager refreshes the connector modes for every hotplug
++  // event before binding the display, so reuse them when they are available.
++  // Probing a second time opens a race with hotplug: a connector that flaps
++  // between the two probes reports no modes and the display would end up with
++  // nothing but the placeholder mode below, which can never be committed.
++  if (connector.GetModes().empty()) {
++    // Probe the connector for modes (IOCTL).
++    auto ret = connector.UpdateModes();
++    if (ret != 0) {
++      ALOGE("Failed to update display modes %d", ret);
++      return false;
++    }
+   }
+ 
+   if (connector.GetModes().empty()) {
