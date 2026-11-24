@@ -145,7 +145,7 @@ MUST NOT 创建 CPU 格式转换器；驱动不支持时 MUST 回退到 NV12M/NV
 ### Requirement: v4l2_codec2 的本地改动以补丁交付
 
 本设备对 `external/v4l2_codec2` 的编码改动 MUST 以补丁形式保存在
-`vendor/6xyun/patches/`，由 `apply-patches.sh` 幂等应用；上游仓库 MUST NOT
+`vendor/6xyun/patches/`，由 `post-sync.py` 幂等应用；上游仓库 MUST NOT
 提交本地修改，`repo sync` 后由 `post-sync.py` 自动重放补丁。
 
 #### Scenario: 上游清洁

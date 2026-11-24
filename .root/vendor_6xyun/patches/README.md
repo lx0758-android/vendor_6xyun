@@ -38,14 +38,28 @@ patches/
 ## 应用方式
 
 ```bash
-device/6xyun/apply-patches.sh          # 手动执行，幂等
-source build/envsetup.sh               # vendorsetup.sh 会自动调用
-python3 device/6xyun/post-sync.py      # repo sync 后自动重放
+python3 device/6xyun/.hooks/patches.py            # 手动重放补丁，幂等
+source build/envsetup.sh                          # vendorsetup.sh 会自动调用
 ```
 
-`apply-patches.sh` 会遍历 `aosp/` 下的所有 `*.patch`，对每个仓库执行：
+`repo sync` 需要带 `--force-checkout`：它会把上次应用的补丁当作未提交修改丢弃，
+随后由 `post-sync.py` 钩子自动重放补丁。
+
+```bash
+repo sync -c -d --force-checkout
+```
+
+> `repo` 没有 `pre-sync` 钩子；同步前「回退补丁」由 `--force-checkout` 完成。
+> 该选项会丢弃所有未提交修改，上游改动必须走补丁流程。
+
+钩子入口固定为 `device/6xyun/post-sync.py`（repo 要求钩子文件名为 `post-sync.py`），
+它只负责编排；实现拆分为 `.hooks/links.py`（软链接）和 `.hooks/patches.py`
+（补丁重放），两者都可以独立执行。
+
+`.hooks/patches.py` 会遍历 `aosp/` 下的所有 `*.patch`，对每个仓库执行：
 
 - 已应用（`git apply --reverse --check` 通过）→ 跳过；
+- 补丁新建的未跟踪文件残留 → 先清理，再应用；
 - 未应用（`git apply --check` 通过）→ 应用；
 - 都不通过 → 报错退出，需要人工处理冲突。
 
@@ -62,6 +76,6 @@ python3 device/6xyun/post-sync.py      # repo sync 后自动重放
 
 3. 在补丁头部补上 `From`、`Subject` 和中文说明（改动、原因、验证方式）；
 4. 用 `git -C <repo> apply --reverse --check <patch>` 确认与当前工作树一致；
-5. 确认 `device/6xyun/apply-patches.sh` 可以幂等执行。
+5. 确认 `python3 device/6xyun/.hooks/patches.py` 可以幂等执行。
 
 > 上游更新后，优先采用上游实现；确认仍需要保留时再重新生成补丁。
