@@ -1,0 +1,18 @@
+# OP-TEE supplicant（tee 域）的厂商补充策略
+#
+# AOSP 已在 system/sepolicy/vendor/tee.te 中提供：
+#   type tee_exec, exec_type, vendor_file_type, file_type;
+#   init_daemon_domain(tee)
+#   allow tee tee_device:chr_file rw_file_perms;
+#   allow tee tee_data_file:dir/file ...;
+# 因此这里只补厂商路径相关规则，不重复定义域、不覆盖上游 allow。
+
+# TA（/vendor/lib/optee_armtz/*.ta）与 libteec.so 都在 /vendor 下：
+# 读取 TA 需要 r，dlopen libteec.so 需要 x。
+r_dir_file(tee, vendor_file)
+allow tee vendor_file:file execute;
+
+# 访问 /data/vendor/tee 之前要先搜索父目录。
+# 目录本身已由 file_contexts 标为 tee_data_file，读写规则见 system/sepolicy。
+allow tee system_data_file:dir search;
+allow tee vendor_data_file:dir search;

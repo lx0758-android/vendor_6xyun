@@ -1,0 +1,52 @@
+// tee-supplicant：为安全世界代理 TA 加载、REE FS、RPMB、socket。
+
+package {
+    default_applicable_licenses: ["device_6xyun_optee_client_license"],
+}
+
+cc_defaults {
+    name: "device_6xyun_tee_supplicant_defaults",
+    defaults: ["device_6xyun_optee_client_defaults"],
+    srcs: [
+        "src/handle.c",
+        "src/plugin.c",
+        "src/prof.c",
+        "src/rpmb.c",
+        "src/sha2.c",
+        "src/hmac_sha2.c",
+        "src/tee_socket.c",
+        "src/tee_supp_fs.c",
+        "src/tee_supplicant.c",
+        "src/teec_ta_load.c",
+    ],
+    local_include_dirs: [
+        "src",
+    ],
+    cflags: [
+        "-DBINARY_PREFIX=\"TEES\"",
+        // REE FS 的根目录，TA 通过 TEE FS 持久化时落到这里。
+        "-DTEE_FS_PARENT_PATH=\"/data/vendor/tee\"",
+        // 生产路径：TA 必须放在 /vendor/lib/optee_armtz/<uuid>.ta。
+        "-DTEEC_LOAD_PATH=\"/vendor/lib\"",
+        // 目录名由 OP-TEE supplicant 固定为 optee_armtz（tee_supplicant.c:456）。
+        "-DTEE_PLUGIN_LOAD_PATH=\"/vendor/lib/tee-supplicant/plugins/\"",
+        // 与上游 tee-supplicant/Makefile 的默认配置一致。
+        "-DCFG_GP_SOCKETS=1",
+        "-DRPMB_EMU=1",
+        "-DCFG_TA_GPROF_SUPPORT",
+        "-DCFG_FTRACE_SUPPORT",
+    ],
+    shared_libs: [
+        "libdl",
+        "libteec",
+    ],
+}
+
+cc_binary {
+    name: "tee-supplicant",
+    defaults: ["device_6xyun_tee_supplicant_defaults"],
+    cflags: [
+        "-DDEBUGLEVEL_1",
+    ],
+    init_rc: ["tee-supplicant.rc"],
+}

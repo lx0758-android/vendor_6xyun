@@ -4,7 +4,7 @@
 #
 # 默认使用 AOSP 树内工具链（clang + bionic + libc++），不依赖外部 NDK。
 # 只读引用 external/mesa3d 与 external/libdrm，不修改、不复制上游源码。
-# 产物写入 out/artifacts/<arch>/，由 vendor/6xyun/prebuilts/gpu/mesa/ 的 Soong 模块交付。
+# 产物写入 $AOSP_ROOT/out/6xyun/mesa/artifacts/<arch>/，由 vendor/6xyun/prebuilts/gpu/mesa/ 的 Soong 模块交付。
 #
 # 同时构建 arm64 与 arm：Android 的 zygote64_32 会启动 32 位 app_process32，
 # 它在预加载 EGL 时只搜索 /vendor/lib/egl，缺少 arm 产物会直接 abort。
@@ -29,7 +29,7 @@ ANDROID_PRODUCT_OUT / 当前目录 / 脚本所在目录 依次自动定位。
 
 环境变量:
   AOSP_ROOT                          显式指定 AOSP 根目录
-  OUT_DIR                            输出目录，默认 <脚本目录>/out
+  OUT_DIR                            输出目录，默认 $AOSP_ROOT/out/6xyun/mesa
   ARCHES                             要构建的架构，默认 "arm64 arm"
   ANDROID_API_LEVEL                  目标 API 级别；aosp 默认 37，ndk 默认 35
   ANDROID_NDK_ROOT / ANDROID_NDK_HOME  仅 ndk 模式需要
@@ -129,7 +129,7 @@ else
 fi
 info "AOSP: $AOSP_ROOT"
 
-OUT_DIR="${CLI_OUT_DIR:-$SCRIPT_DIR/out}"
+OUT_DIR="${CLI_OUT_DIR:-$AOSP_ROOT/out/6xyun/mesa}"
 MESA_SRC="${MESA_SRC:-$AOSP_ROOT/external/mesa3d}"
 LIBDRM_SRC="${LIBDRM_SRC:-$AOSP_ROOT/external/libdrm}"
 BUILD_DIR="${BUILD_DIR:-$OUT_DIR/build}"

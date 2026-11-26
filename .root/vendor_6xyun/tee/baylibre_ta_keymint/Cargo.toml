@@ -1,0 +1,73 @@
+#
+# Copyright (C) 2024 The Android Open Source Project
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+[package]
+name = "ta"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+default = ["log-warn"]
+# Log level features - only one should be enabled
+log-off = []
+log-warn = []
+log-info = []
+log-debug = []
+log-trace = []
+
+[dependencies]
+der = { version = "^0.7.2", features = ["alloc", "derive"] }
+ed25519-dalek = { version = "2.1.1", default-features = false, features = ["zeroize"] }
+hex = { version = "0.4", default-features = false }
+kmr-common = "*"
+kmr-ta = "*"
+kmr-wire = "*"
+log = "0.4"
+optee-ipc-ta = { path = "../baylibre_common_optee/optee_channel/optee-ipc-ta" }
+optee-logger-ta = { path = "../baylibre_common_optee/optee_channel/optee-logger-ta" }
+optee-ta-common = { path = "../baylibre_common_optee/ta_common" }
+optee-utee = { path = "../baylibre_common_optee/lib_teaclave_sdk/optee-utee", default-features = false }
+optee-utee-sys = { path = "../baylibre_common_optee/lib_teaclave_sdk/optee-utee/optee-utee-sys", default-features = false }
+pkcs1 = { version = "^0.7.5", features = ["alloc", "pkcs8"] }
+pkcs8 = "^0.10.2"
+sec1 = { version = "0.7.3", features = ["alloc", "der", "pkcs8", "point"] }
+spin = { version = "0.10", default-features = false, features = ["once", "mutex", "spin_mutex"] }
+typenum = "1.17.0"
+x25519-dalek = { version = "2.0.1", features = ["static_secrets"] }
+zeroize = { version = "^1.5.6", features = ["alloc", "zeroize_derive"] }
+
+[patch.crates-io]
+# Builds are offline: every crates.io dependency is taken from the AOSP tree.
+# Use local AOSP system/keymint from manifest
+kmr-common = { path = "../../../../../../system/keymint/common" }
+kmr-derive = { path = "../../../../../../system/keymint/derive" }
+kmr-ta = { path = "../../../../../../system/keymint/ta" }
+kmr-wire = { path = "../../../../../../system/keymint/wire" }
+# AOSP only vendors const-oid 0.10, exposed as 0.9 by a shim (see its Cargo.toml)
+const-oid = { path = "../baylibre_common_optee/const_oid" }
+# Crates not vendored in AOSP: crates.io releases, one repository per crate
+# Crates vendored in AOSP external/rust/android-crates-io
+
+[profile.release]
+panic = "abort"
+lto = true
+opt-level = 3
+codegen-units = 1
+
+[profile.dev]
+panic = "abort"
+opt-level = 0
+debug = true
+lto = false

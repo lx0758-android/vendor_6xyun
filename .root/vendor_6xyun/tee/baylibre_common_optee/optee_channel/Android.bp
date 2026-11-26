@@ -1,0 +1,62 @@
+//
+// Copyright (C) 2026 BayLibre
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// HAL 侧的 OP-TEE channel，源码从 vendor/baylibre/optee_ta_rust 本地化到本项目。
+// 模块名与 crate 名保持上游值，HAL 源码无需改动。
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+// GlobalPlatform TEE Client API, generated from libteec's tee_client_api.h
+rust_bindgen {
+    name: "libtee_client_api_bindgen",
+    crate_name: "tee_client_api_bindgen",
+    wrapper_src: "libteec_bindgen.h",
+    source_stem: "bindings",
+    vendor: true,
+    lints: "none",
+    clippy_lints: "none",
+    shared_libs: ["libteec"],
+    header_libs: ["libteec_public_headers"],
+    bindgen_flags: [
+        "--allowlist-function=TEEC_.*",
+        "--allowlist-type=TEEC_.*",
+        "--allowlist-var=TEEC_.*",
+    ],
+}
+
+rust_library {
+    name: "libtee_optee_bindings",
+    crate_name: "tee_optee_bindings",
+    vendor: true,
+    srcs: ["optee_bindings.rs"],
+    lints: "vendor",
+    clippy_lints: "vendor",
+    rustlibs: ["libtee_client_api_bindgen"],
+    shared_libs: ["libteec"],
+}
+
+rust_library {
+    name: "libtee_optee_channel",
+    crate_name: "tee_optee_channel",
+    vendor: true,
+    srcs: ["optee_channel.rs"],
+    lints: "vendor",
+    clippy_lints: "vendor",
+    rustlibs: [
+        "libtee_optee_bindings",
+        "liblog_rust",
+    ],
+}

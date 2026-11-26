@@ -1,0 +1,8 @@
+# attestation IDs provisioning（keymint-optee-provision-ids）
+#
+# 工具需要读取 ro.product.*_for_attestation / ro.product.vendor.* / ro.serialno。
+# serialno_prop 被 system/sepolicy/private/domain.te 的 neverallow 限制，但
+# hal_keymint_server 在例外列表里，因此把这个工具放进 hal_keymint_default 域，
+# 而不是 tee 域。
+get_prop(hal_keymint_default, build_attestation_prop)
+get_prop(hal_keymint_default, serialno_prop)

@@ -12,9 +12,10 @@ patches/
 │   ├── external/drm_hwcomposer/
 │   ├── external/minigbm/
 │   └── external/v4l2_codec2/
-└── kernel/<主题>/                # 内核补丁（来源、基线等见各自 README）
-    ├── hdmi-hotplug/
-    └── rkvenc-v1/
+├── kernel/<主题>/                # 内核补丁（来源、基线等见各自 README）
+│   ├── hdmi-hotplug/
+│   └── rkvenc-v1/
+└── optee_os/                     # OP-TEE 平台/性能补丁（留档 + 重建）
 ```
 
 ## 命名约定

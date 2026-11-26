@@ -1,0 +1,49 @@
+# BayLibre Rust TA 公共源码（项目内维护）
+
+来源：`github.com/BayLibre/android_vendor_baylibre_optee_ta_rust`
+分支：`vsatoes/android-17`
+同步时的 commit：`e77b124f2a266c3b3953c68dd49caafca8d6ed8d`
+
+本目录只放 KeyMint 与 Gatekeeper **共用的部分**：
+
+```text
+ta_common/         原 security_ta/common：ta.mk、TA UUID、stubs、链接脚本
+const_oid/         原 security_ta/rust/const-oid：const-oid 0.9 shim
+optee_channel/     原 optee_channel：HAL 侧 libtee_optee_channel + TA 侧 IPC/logger
+```
+
+具体 TA 的 crate 分别放在 `baylibre_ta_keymint/`、`baylibre_ta_gatekeeper/`；
+HAL 在 `baylibre_hal_keymint/`、`baylibre_hal_gatekeeper/`。
+
+## 相对上游的适配
+
+- 目录拆分：
+  - `security_ta/common` → `baylibre_common_optee/ta_common`
+  - `security_ta/rust/const-oid` → `baylibre_common_optee/const_oid`
+  - `optee_channel` → `baylibre_common_optee/optee_channel`
+  - `security_ta/{keymint,gatekeeper}` → `baylibre_ta_{keymint,gatekeeper}`
+- `Cargo.toml` 路径：
+  - `optee-utee`/`optee-utee-sys` 指向
+    `vendor/6xyun/tee/baylibre_common_optee/lib_teaclave_sdk`；
+  - KeyMint 的 `kmr-*` 指向 AOSP `system/keymint`；
+  - Gatekeeper 的 `gk-ta`/`gk-wire` 指向 AOSP `system/gatekeeper/rust`，
+    `hal-wire` 指向 `system/security/hals`；
+  - crates.io 依赖由 `vendor/6xyun/tee/baylibre_common_optee/lib_crates` 提供；
+  - `const_oid` 的 AOSP `android-crates-io` 路径按新层级调整。
+- Gatekeeper TA 从上游同步后删除了 `Android.mk`，避免设备树被 Soong 扫描时
+  触发上游的 `BUILD_OPTEE_MK` 构建。
+- Gatekeeper 上游 `Cargo.lock` 与本地 vendored 版本不一致，构建脚本会在
+  `out/` 副本里删掉 lock 后离线重新解析（`CARGO_LOCK_ARG` 置空）。
+
+## 构建
+
+```bash
+vendor/6xyun/tee/scripts/build_keymint_ta.sh
+vendor/6xyun/tee/scripts/build_gatekeeper_ta.sh
+```
+
+脚本把 `baylibre_ta_*` 与 `baylibre_common_optee` 复制到 `out/`，
+`baylibre_common_optee/lib_teaclave_sdk` 以软链接加入；产物更新到
+`vendor/6xyun/tee/prebuilts/<uuid>.ta`。
+
+许可证：Apache-2.0（见 `LICENSE`）。

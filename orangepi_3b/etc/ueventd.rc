@@ -4,3 +4,12 @@
 # 运行，属组包含 camera，需要通过 /dev/video* 打开 rkvenc 的 M2M 节点。
 # 平台已把 /dev/video[0-9]* 标为 video_device，这里只补权限。
 /dev/video*   0660   system   camera
+
+# OP-TEE 设备节点
+#
+# optee 驱动注册两个 misc 设备：/dev/tee0（普通世界客户端，如 KeyMint HAL）
+# 与 /dev/teepriv0（supplicant 专用，处理 RPC）。supplicant 以 root 运行，
+# 普通世界 HAL 以 system 身份运行，因此 tee0 放给 system 组；teepriv0 只留给
+# root，避免任意进程冒充 supplicant 回应安全世界的请求。
+/dev/tee[0-9]*       0660   root   system
+/dev/teepriv[0-9]*   0600   root   root

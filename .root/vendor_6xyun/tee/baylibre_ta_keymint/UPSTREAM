@@ -1,0 +1,24 @@
+# KeyMint TA（项目内维护）
+
+来源：`github.com/BayLibre/android_vendor_baylibre_optee_ta_rust`
+分支：`vsatoes/android-17`
+同步时的 commit：`e77b124f2a266c3b3953c68dd49caafca8d6ed8d`
+上游子目录：`security_ta/keymint/`
+
+本目录保留 KeyMint TA 的 Cargo 工程、Makefile、源码与 README；共用代码在
+`../baylibre_common_optee/`：
+
+- `ta_common/`：ta.mk、UUID、stubs、链接脚本
+- `optee_channel/`：TA 侧 IPC/logger
+- `const_oid/`：const-oid 0.9 shim
+
+相对上游的适配：
+
+- `src/main.rs` 的 `sdd_mgr: None` 与 `ta.set_boot_info(...)`（`/data` 解锁前不访问
+  REE FS，同时合成 ROT）；
+- `Cargo.toml` 的 `optee-utee`、`kmr-*`、`const-oid` 路径按新目录调整，构建脚本会
+  再改写成绝对路径；
+- `Android.mk` 已删除，避免 Soong 扫描时触发上游构建。
+
+构建：`../scripts/build_keymint_ta.sh`，产物更新到 `../prebuilts/`。
+许可证：Apache-2.0（见 `../baylibre_common_optee/LICENSE`）。

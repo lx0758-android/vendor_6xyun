@@ -1,0 +1,11 @@
+# libteec（OP-TEE client）
+
+上游项目：`OP-TEE/optee_client`
+仓库：`https://github.com/OP-TEE/optee_client`
+版本：3.13.0
+commit：`7c9c423d00e96bf51debd5fe10fd70dce83be5cc`
+日期：2021-04-27
+许可证：BSD-2-Clause
+
+本目录是上游 `libteec/` 子目录的原样拷贝，只额外增加了 Android.bp。
+对外头文件在 `../optee_lib_common/public/`。

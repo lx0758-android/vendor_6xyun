@@ -1,0 +1,34 @@
+# OP-TEE 非安全侧 supplicant
+#
+# 常驻服务：为安全世界代理 TA 加载、REE FS、RPMB、socket 等请求。
+# 运行在 AOSP 预定义的 tee 域（system/sepolicy/vendor/tee.te 的
+# init_daemon_domain(tee) 与 tee_exec），厂商侧只需在 file_contexts 标注
+# /vendor/bin/tee-supplicant，并补齐 TA 目录与持久化目录的访问权限。
+#
+# 启动时机：与 KeyMint HAL 同属 early_hal。KeyMint 打开 /dev/tee0 之前
+# supplicant 必须已经在对 /dev/teepriv0 做 ioctl，否则安全世界无法向
+# 非安全侧取 TA / 密钥文件。HAL 侧对 TEEC_InitializeContext 失败有重试，
+# 因此两者同为 early_hal 不需要额外等待。
+
+# KeyMint HAL 属于 early_hal，而 class_start early_hal 在 init.rc 的
+# "on late-fs" 里执行；因此必须在这之前把 /dev/tee0 的 DAC 修好，
+# 不能放在 post-fs-data（那里已经太晚）。
+#
+# optee 驱动随 vendor_boot 在第一阶段加载，/dev/tee0 在第二阶段 start
+# 之前就已存在；vendor 的 ueventd.rc 来不及作用于 first-stage 创建的
+# misc 节点，所以这里显式纠正。tee-supplicant 用的 /dev/teepriv0 保持
+# root 0600。
+on post-fs
+    chown system system /dev/tee0
+    chmod 0660 /dev/tee0
+
+on post-fs-data
+    # TEE 持久化存储根目录（TEE_FS_PARENT_PATH="/data/vendor/tee"）。
+    # tee_supp_fs.c 的 mkpath() 也会兜底创建，但由 init 创建可以保证
+    # 标签/属主正确，并且 supplicant 域不必拥有 /data/vendor 的写权限。
+    mkdir /data/vendor/tee 0700 root root
+
+service vendor.tee-supplicant /vendor/bin/tee-supplicant
+    class early_hal
+    user root
+    group root

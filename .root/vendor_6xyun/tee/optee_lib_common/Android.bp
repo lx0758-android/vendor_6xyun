@@ -1,0 +1,42 @@
+// OrangePi-3B (RK3566) OP-TEE 非安全侧客户端
+//
+// OP-TEE client 的公共头文件与构建选项。
+//
+// 源码按构建单元拆到：
+//   optee_lib_teec/       libteec
+//   optee_bin_supplicant/    tee-supplicant
+//
+// 本文件只保留 package、license 与共用编译选项。
+
+package {
+    default_applicable_licenses: ["device_6xyun_optee_client_license"],
+}
+
+license {
+    name: "device_6xyun_optee_client_license",
+    license_kinds: ["SPDX-license-identifier-BSD-2-Clause"],
+    license_text: ["LICENSE"],
+}
+
+// 与上游 flags.mk / android_flags.mk 对齐的公共部分。
+// 日志等级不放在 defaults 里：teec_trace.h 按 DEBUGLEVEL_1..4 的先后顺序取第一个
+// 命中的宏，defaults 里再给一个会和模块自己的等级叠加成“低等级优先”。因此
+// 每个模块各自只给一个等级：生产件 1（只报错误），门禁件 4（全量 DMSG）。
+cc_defaults {
+    name: "device_6xyun_optee_client_defaults",
+    vendor: true,
+    cflags: [
+        "-D_GNU_SOURCE",
+        "-D_FILE_OFFSET_BITS=64",
+        "-Wall",
+    ],
+    header_libs: ["libteec_public_headers"],
+}
+
+// public/ 是 libteec 的对外头文件；用 header_libs 交付，
+// 避免在 Android.bp 里写跨目录的 ../ 路径（Soong 不允许）。
+cc_library_headers {
+    name: "libteec_public_headers",
+    vendor: true,
+    export_include_dirs: ["public"],
+}

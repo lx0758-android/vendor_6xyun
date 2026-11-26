@@ -1,0 +1,32 @@
+# Rust TA 的 crates.io 依赖（vendored sources）
+
+本目录是 BayLibre KeyMint / Gatekeeper TA 共用的 crates.io 依赖快照。TA 的上游 `Cargo.toml`
+假设这些 crate 位于 AOSP 的 `external/rust/{crates,android-crates-io}`，
+但 Android 17 的 Rust crate 布局已变化，且其中一部分（`ed25519-dalek`、
+`x25519-dalek`、`generic-array` 等）不在 AOSP 树中。
+
+## 依赖组合
+
+- TA：`vendor/baylibre/optee_ta_rust`（`vsatoes/android-17`）
+- Teaclave：`github.com/BayLibre/android_external_rust_teaclave-trustzone-sdk`
+  （`vsatoes/android-17_v0.7.0`；官方同名分支缺少 `PrivateRee` 等 TA 需要的新 API）
+- `kmr-*`：本树 `system/keymint`
+
+## 生成方式
+
+```bash
+# 在 TA 源码副本上把相对 AOSP 路径改成绝对路径、删除 external/rust patch，
+# 然后：
+prebuilts/rust-toolchain/linux-x86/1.93.1/bin/cargo vendor --versioned-dirs <本目录>
+```
+
+构建时由 `scripts/build_keymint_ta.sh` 生成 `third_party/keymint-ta/.cargo/config.toml`，
+把 crates.io 重定向到本目录；TA 源码在 `third_party/keymint-ta/` 直接维护，
+其中的 `Cargo.toml` 已删除指向 `external/rust` 的 patch。
+
+## 版本
+
+- 版本集合由 `Cargo.lock.resolved` 固定；
+- 生成时间：2026-11-25；
+- crate 数量：58；
+- 许可证随各 crate 自带（多为 MIT/Apache-2.0，个别 BSD-3-Clause）。

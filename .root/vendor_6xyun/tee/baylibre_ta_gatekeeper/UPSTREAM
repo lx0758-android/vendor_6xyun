@@ -1,0 +1,19 @@
+# Gatekeeper TA（项目内维护）
+
+来源：`github.com/BayLibre/android_vendor_baylibre_optee_ta_rust`
+分支：`vsatoes/android-17`
+同步时的 commit：`e77b124f2a266c3b3953c68dd49caafca8d6ed8d`
+上游子目录：`security_ta/gatekeeper/`
+
+本目录保留 Gatekeeper TA 的 Cargo 工程、Makefile、源码与 README；共用代码在
+`../baylibre_common_optee/`。
+
+相对上游的适配：
+
+- 删除上游 `Android.mk`，避免 Soong 扫描时触发 `BUILD_OPTEE_MK`；
+- `Cargo.toml` 的 `optee-utee`、`gk-ta`/`gk-wire`、`hal-wire` 路径按新目录调整；
+- 上游 `Cargo.lock` 与本地 vendored 版本不一致，构建脚本在 `out/` 副本里删掉
+  lock 后离线重新解析。
+
+构建：`../scripts/build_gatekeeper_ta.sh`，产物更新到 `../prebuilts/`。
+许可证：Apache-2.0（见 `../baylibre_common_optee/LICENSE`）。

@@ -8,6 +8,9 @@ $(call inherit-product, $(SRC_TARGET_DIR)/product/core_64_bit.mk)
 $(call inherit-product, $(SRC_TARGET_DIR)/product/aosp_arm64.mk)
 $(call inherit-product, $(SRC_TARGET_DIR)/product/generic_ramdisk.mk)
 
+# TEE 栈（tee-supplicant、KeyMint TA/HAL）统一由 vendor/6xyun/tee/tee.mk 安装。
+$(call inherit-product, vendor/6xyun/tee/tee.mk)
+
 # Dalvik 堆参数：不声明时运行时兜底只有 -Xms 4m / -Xmx 16m，系统服务必崩。
 # growth 取 2/4 GiB 通用档 192m；minfree/maxfree/利用率沿用 ART 默认量级，避免大块分配频繁 GC。
 PRODUCT_VENDOR_PROPERTIES += \
@@ -188,6 +191,12 @@ PRODUCT_COPY_FILES += \
 PRODUCT_COPY_FILES += \
     frameworks/native/data/etc/android.hardware.opengles.aep.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.opengles.aep.xml
 
+# 安全锁屏（PIN/Pattern/Password）。
+# LockSettingsService 用 PackageManager.FEATURE_SECURE_LOCK_SCREEN 初始化
+# mHasSecureLockScreen；缺失时它会拒绝设置安全凭据，Settings 里也没有可用的锁屏方式。
+PRODUCT_COPY_FILES += \
+    frameworks/native/data/etc/android.software.secure_lock_screen.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.software.secure_lock_screen.xml
+
 # Vulkan 标准特性声明。第三方检测工具（AIDA64、Device Info HW 等）判断设备
 # 是否支持 Vulkan 时，先通过 PackageManager 查这三个 feature；缺失时会直接
 # 显示“不支持 Vulkan”，并不会去 dlopen 驱动。文件名必须用无版本号的固定名。
@@ -237,9 +246,12 @@ PRODUCT_COPY_FILES += \
 # 最小系统服务集：密钥、电源、健康
 # 不提供启动槽位控制服务：单槽位且无 OTA，默认实现在无槽位后缀时启动即崩，
 # 其 VINTF 声明会让 vold 的检查点探测无限等待，故整体不引入。
+#
+# KeyMint 走 OP-TEE：
+#   - 原来的 com.android.hardware.keymint.rust_nonsecure 必须下线，
+#     否则两个实现会争抢 IKeyMintDevice/default。
 # ---------------------------------------------------------------------------
 PRODUCT_PACKAGES += \
-    com.android.hardware.keymint.rust_nonsecure \
     android.hardware.power-service.6xyun \
     android.hardware.health-service.6xyun \
     android.hardware.lights-service.6xyun

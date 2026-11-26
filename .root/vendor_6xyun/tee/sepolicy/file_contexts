@@ -1,0 +1,15 @@
+# OP-TEE 相关文件上下文
+#
+# 设备节点由 optee 驱动创建；tee0 给普通世界客户端（KeyMint HAL），
+# teepriv0 只给 tee-supplicant。DAC 由 tee-supplicant.rc 的
+# `on post-fs` 与 ueventd.rc 共同约束，这里只负责 SELinux 类型。
+
+/dev/tee[0-9]*         u:object_r:tee_device:s0
+/dev/teepriv[0-9]*     u:object_r:tee_device:s0
+
+# supplicant、TA 持久化目录，以及 KeyMint HAL（OP-TEE 实现）
+/(vendor|system/vendor)/bin/tee-supplicant   u:object_r:tee_exec:s0
+/(vendor|system/vendor)/bin/keymint-optee-provision-ids u:object_r:hal_keymint_default_exec:s0
+/data/vendor/tee(/.*)?                       u:object_r:tee_data_file:s0
+/(vendor|system/vendor)/bin/hw/android\.hardware\.security\.keymint-service\.optee\.rust u:object_r:hal_keymint_default_exec:s0
+/(vendor|system/vendor)/bin/hw/android\.hardware\.gatekeeper-service\.optee\.rust u:object_r:hal_gatekeeper_default_exec:s0

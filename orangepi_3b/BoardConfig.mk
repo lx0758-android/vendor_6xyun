@@ -30,6 +30,13 @@ BOARD_BUILD_PARMETERS_TXT := true
 # 引导程序产物
 # ---------------------------------------------------------------------------
 UBOOT_DIR := u-boot/build
+
+# kmr_hal 启动时会校验 ro.vendor.build.security_patch 的 YYYY-MM-DD 格式。
+# AOSP 的 VENDOR_SECURITY_PATCH 没有默认值，需要产品显式给出；这里与
+# release config 的 RELEASE_PLATFORM_SECURITY_PATCH（cp2a = 2026-06-05）
+# 保持一致。BoardConfig 解析时该变量不一定已经可用，因此给同步的兜底值。
+VENDOR_SECURITY_PATCH := $(if $(PLATFORM_SECURITY_PATCH),$(PLATFORM_SECURITY_PATCH),2026-06-05)
+
 PRODUCT_COPY_FILES += \
     $(UBOOT_DIR)/idbloader.img:idbloader.img \
     $(UBOOT_DIR)/u-boot.itb:u-boot.itb
@@ -184,8 +191,11 @@ USE_XML_AUDIO_POLICY_CONF := 1
 # ---------------------------------------------------------------------------
 # SELinux 与硬件接口清单
 # ---------------------------------------------------------------------------
+# Soong 不跟随软链接目录，vendor/6xyun/tee/sepolicy 必须写实际路径；
+# 公开路径仍是 vendor/6xyun/tee/sepolicy。
 BOARD_SEPOLICY_DIRS += \
-    device/6xyun/orangepi_3b/sepolicy
+    device/6xyun/orangepi_3b/sepolicy \
+    device/6xyun/.root/vendor_6xyun/tee/sepolicy
 
 DEVICE_MANIFEST_FILE := device/6xyun/orangepi_3b/manifest.xml
 DEVICE_MATRIX_FILE := device/6xyun/orangepi_3b/compatibility_matrix.xml

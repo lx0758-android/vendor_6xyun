@@ -126,7 +126,7 @@ Mesa 侧关闭了 zlib/zstd/shader-cache/libbacktrace，避免拉取外部 wrap 
 
 ## 产物
 
-`out/artifacts/<arch>/` 下各应出现五个库：
+`$AOSP_ROOT/out/6xyun/mesa/artifacts/<arch>/` 下各应出现五个库：
 
 | 文件 | 安装位置（由 Soong 模块决定） |
 |---|---|
@@ -179,4 +179,4 @@ debug.mesa.pan.i.want.a.broken.vulkan.driver=1
 - 不允许手工替换 `.so`；升级 Mesa/libdrm 后必须重跑本脚本并更新哈希；
 - `readelf -d` 只允许依赖 bionic、libdrm、libnativewindow、libsync 等平台库与自身；出现平台不存在的库时回到构建参数修正，不得在设备上补库绕过；
 - C++ 运行时静态链接，避免额外交付 `libc++_shared.so`；
-- 产物先留在 `out/artifacts/<arch>/`，由 `2.5` 再复制到 `vendor/6xyun/prebuilts/gpu/mesa/<arch>/`，两边不要手工同步。
+- 产物先留在 `$AOSP_ROOT/out/6xyun/mesa/artifacts/<arch>/`，由 `2.5` 再复制到 `vendor/6xyun/prebuilts/gpu/mesa/<arch>/`，两边不要手工同步。

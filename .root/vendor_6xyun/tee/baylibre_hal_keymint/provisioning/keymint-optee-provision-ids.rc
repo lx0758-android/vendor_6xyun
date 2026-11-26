@@ -1,0 +1,24 @@
+# KeyMint attestation IDs 一次性 provisioning
+#
+# 在 post-fs-data 触发：此时 vold 已挂载 /data，tee-supplicant 已在 early_hal
+# 启动，/data/vendor/tee 由 supplicant 的 mkpath 兜底创建。比
+# sys.boot_completed 更早，但仍在 FBE 早启 KeyMint 路径之后。
+#
+# TA 侧只接受一次：首次成功后，后续启动会返回 TEE_ERROR_ACCESS_CONFLICT，
+# 服务退出；不会影响开机。
+#
+# 需要重新 provisioning 时，清 userdata / /data/vendor/tee 后重启。
+
+# 运行在 hal_keymint_default 域（可访问 tee_device，且允许读 serialno_prop）
+service vendor.keymint-provision-ids /vendor/bin/keymint-optee-provision-ids set-attestation-ids
+    class late_start
+    user root
+    group system
+    oneshot
+    disabled
+
+on post-fs-data
+    # 与 tee-supplicant.rc 的 mkdir 重复一次，确保目录先存在且带 tee_data_file 标签，
+    # 避免两个 rc 的 post-fs-data action 执行顺序不确定。
+    mkdir /data/vendor/tee 0700 root root
+    start vendor.keymint-provision-ids

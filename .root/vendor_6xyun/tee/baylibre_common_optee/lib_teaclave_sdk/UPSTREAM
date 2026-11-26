@@ -1,0 +1,14 @@
+# Teaclave TrustZone SDK（构建期依赖）
+
+来源：`github.com/BayLibre/android_external_rust_teaclave-trustzone-sdk`
+分支：`vsatoes/android-17_v0.7.0`
+仓库：`https://github.com/BayLibre/android_external_rust_teaclave-trustzone-sdk`
+
+提供 Rust TA 运行时：
+
+- `optee-utee`（0.7.0）：Rust 侧 TEE Client/Internal API
+- `optee-utee-sys`：syscall/FFI
+- `optee-utee-build`：编译期工具
+
+`optee-version.txt` 标的是 OP-TEE 4.8.0 兼容基线。只参与
+`scripts/build_*_ta.sh` 的 cargo 构建，不进入 Android 镜像。

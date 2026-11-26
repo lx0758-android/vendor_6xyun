@@ -1,0 +1,22 @@
+// libteec：非安全侧 TEE Client API
+
+package {
+    default_applicable_licenses: ["device_6xyun_optee_client_license"],
+}
+
+cc_library_shared {
+    name: "libteec",
+    defaults: ["device_6xyun_optee_client_defaults"],
+    srcs: [
+        "src/tee_client_api.c",
+        "src/teec_trace.c",
+    ],
+    cflags: [
+        "-DBINARY_PREFIX=\"TEEC\"",
+        "-DDEBUGLEVEL_1",
+    ],
+    // 上游 include/ 是 libteec 的私有头文件。
+    local_include_dirs: ["include"],
+    // public/ 由 libteec_public_headers 提供，并继续向消费者导出。
+    export_header_lib_headers: ["libteec_public_headers"],
+}
