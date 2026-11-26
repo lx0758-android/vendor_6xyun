@@ -23,7 +23,7 @@
 
 ## Impact
 
-- 设备配置：`device/6xyun/orangepi_3b/etc/fstab.orangepi_3b`（一行）
+- 设备配置：`vendor/6xyun/product/orangepi_3b/etc/fstab.orangepi_3b`（一行）
 - 数据交付：必须重建 `/data`
 - 安全口径：整块设备加密 + 文件级加密；两类密钥均由密钥服务封装；离线读取时内容、文件名、目录结构均不可读
 - 不修改上游 AOSP；不涉及 AVB 与证明策略

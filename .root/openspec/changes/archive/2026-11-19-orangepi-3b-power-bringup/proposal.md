@@ -48,6 +48,6 @@
 ## Impact
 
 - 内核：板级 fragment、板级设备树、`rk805-pwrkey` 的唤醒路径、LED 模块与 label。
-- 厂商实现：`vendor/6xyun/hardware/power/`、`vendor/6xyun/hardware/lights/`、`vendor/6xyun/hardware/health/`。
-- 设备配置：`device/6xyun/orangepi_3b/ProductConfig.mk`、`device/6xyun/orangepi_3b/overlay/`、`device/6xyun/orangepi_3b/init/init.orangepi_3b.rc`、`device/6xyun/orangepi_3b/sepolicy/file_contexts`。
+- 厂商实现：`vendor/6xyun/source/hardware/power/`、`vendor/6xyun/source/hardware/lights/`、`vendor/6xyun/source/hardware/health/`。
+- 设备配置：`vendor/6xyun/product/orangepi_3b/ProductConfig.mk`、`vendor/6xyun/product/orangepi_3b/overlay/`、`vendor/6xyun/product/orangepi_3b/init/init.orangepi_3b.rc`、`vendor/6xyun/product/orangepi_3b/sepolicy/file_contexts`。
 - 验证面：自动挂起已关闭（`dumpsys power`）、电源键唤醒、`eth0` 链路、Power HAL 注册与 hint、regulator 状态、关机/重启、RTC 闹钟、LED sysfs 与通知灯、`dumpsys battery` 的供电与电池状态。

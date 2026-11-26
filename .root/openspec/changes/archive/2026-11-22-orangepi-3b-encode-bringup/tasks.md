@@ -79,7 +79,7 @@
 
 ## 11. 上游清洁
 
-- [x] 11.1 内核改动只落在板级提交与 `vendor/6xyun/patches/kernel/rkvenc-v1/` 补丁序列
+- [x] 11.1 内核改动只落在板级提交与 `vendor/6xyun/source/patches/kernel/rkvenc-v1/` 补丁序列
 - [x] 11.2 `external/v4l2_codec2` 的改动以本地补丁交付，上游不提交修改
 - [x] 11.3 补丁保留为对照，板级适配改动合入单个提交；`README.md` 记录差异
 
@@ -91,7 +91,7 @@
 - [x] 12.4 `V4L2Encoder` 增加 `configureH265()`：profile/level/tier、QP 范围、去块滤波、`PREPEND_SPSPPS_TO_IDR=1`、`HEADER_MODE=JOINED_WITH_1ST_FRAME`
 - [x] 12.5 新增 HEVC CSD 提取（VPS=32/SPS=33/PPS=34，带 4 字节起始码），并在 `V4L2EncodeComponent` 置位 `mExtractCSD`、在 `EncodeComponent` 按 profile 分派
 - [x] 12.6 `media_codecs_c2.xml` 增加 `video/hevc` 条目（Main、1920x1080、`64x96` 下限、64x64 block），vendor `service.cpp` 注册 HEVC 编码器
-- [x] 12.7 把上述上游改动并入 `vendor/6xyun/patches/aosp/external/v4l2_codec2/`，保持 `apply-patches.sh` 幂等
+- [x] 12.7 把上述上游改动并入 `vendor/6xyun/source/patches/aosp/external/v4l2_codec2/`，保持 `apply-patches.sh` 幂等
 - [x] 12.8 验证：`dumpsys media.player` 的 Encoder 段枚举到 HEVC 编码器；软件解码器接受输出码流；scrcpy `--video-codec=h265` 颜色正确、长会话稳定、CPU 接近 H.264 路径
 - [x] 12.9 验证回退：删除 HEVC 清单条目后，H.264 硬件编码与软件编解码器均不受影响
 

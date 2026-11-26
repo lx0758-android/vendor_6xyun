@@ -35,10 +35,10 @@
 ## Impact
 
 - 独立仓库：`$OPTEE_OS` 直接承载 RK3568 flavor 源码改动与构建（由用户提交），本项目只记录参数与结论，不建立构建依赖。
-- 设备配置：`device/6xyun/orangepi_3b/{ProductConfig.mk, manifest.xml, sepolicy/, etc/ueventd.rc}`
-- 厂商代码：`vendor/6xyun/tee/` 采用 `厂商_功能_具体名称` 组织：`baylibre_hal_keymint`、`baylibre_hal_gatekeeper`、`baylibre_ta_keymint`、`baylibre_ta_gatekeeper`、`baylibre_common_optee`（公用 TA 代码、channel、`lib_teaclave_sdk` 与 `lib_crates`）；`scripts/` 放出树构建脚本；`prebuilts/` 放已签名 `.ta`；`optee_lib_common/`、`optee_lib_teec/`、`optee_bin_supplicant/` 分别放公共头文件、libteec、tee-supplicant。部署后为 `/vendor/bin/tee-supplicant`、`/vendor/lib64/libteec.so`、`/vendor/lib/optee_armtz/`
-- KeyMint TA/HAL：TA 源码分别在 `vendor/6xyun/tee/baylibre_ta_keymint` 与 `baylibre_ta_gatekeeper`，公用部分在 `baylibre_common_optee`，Teaclave SDK 副本在 `vendor/6xyun/tee/baylibre_common_optee/lib_teaclave_sdk`，不再依赖 `vendor/baylibre`、`external/rust` 的 repo 项目；TA 产物在 `vendor/6xyun/tee/prebuilts/<uuid>.ta`（预编译），HAL 在 `vendor/6xyun/tee/baylibre_hal_*`（源码，AOSP 构建期编译）。安装入口统一为 `vendor/6xyun/tee/tee.mk`
+- 设备配置：`vendor/6xyun/product/orangepi_3b/{ProductConfig.mk, manifest.xml, sepolicy/, etc/ueventd.rc}`
+- 厂商代码：`vendor/6xyun/source/tee/` 采用 `厂商_功能_具体名称` 组织：`baylibre_hal_keymint`、`baylibre_hal_gatekeeper`、`baylibre_ta_keymint`、`baylibre_ta_gatekeeper`、`baylibre_common_optee`（公用 TA 代码、channel、`lib_teaclave_sdk` 与 `lib_crates`）；`scripts/` 放出树构建脚本；`prebuilts/` 放已签名 `.ta`；`optee_lib_common/`、`optee_lib_teec/`、`optee_bin_supplicant/` 分别放公共头文件、libteec、tee-supplicant。部署后为 `/vendor/bin/tee-supplicant`、`/vendor/lib64/libteec.so`、`/vendor/lib/optee_armtz/`
+- KeyMint TA/HAL：TA 源码分别在 `vendor/6xyun/source/tee/baylibre_ta_keymint` 与 `baylibre_ta_gatekeeper`，公用部分在 `baylibre_common_optee`，Teaclave SDK 副本在 `vendor/6xyun/source/tee/baylibre_common_optee/lib_teaclave_sdk`，不再依赖 `vendor/baylibre`、`external/rust` 的 repo 项目；TA 产物在 `vendor/6xyun/source/tee/prebuilts/<uuid>.ta`（预编译），HAL 在 `vendor/6xyun/source/tee/baylibre_hal_*`（源码，AOSP 构建期编译）。安装入口统一为 `vendor/6xyun/source/tee/tee.mk`
 - 系统接口：KeyMint / RemotelyProvisionedComponent / SecureClock / SharedSecret 的 AIDL 默认实例，以及 keystore2 的实例选择
 - 引导固件：`u-boot.itb` 内的 BL32 被替换；BL31 与 U-Boot 只使用已有能力
-- 不修改上游 AOSP 源码；确需修改时走 `vendor/6xyun/patches/`
+- 不修改上游 AOSP 源码；确需修改时走 `vendor/6xyun/source/patches/`
 - 安全口径：TA 信任根由项目私钥决定；HUK/安全存储强度本阶段不达标，必须在 `design.md` 与本规格中写明

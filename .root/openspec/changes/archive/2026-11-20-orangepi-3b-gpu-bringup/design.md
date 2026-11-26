@@ -14,7 +14,7 @@
 - 内核是 6.18.32 + AOSP 补丁的 mixed build，板级只能加模块，bool 选项要动 `gki_defconfig`；
 - 不引入闭源 GPU 驱动；
 - 所有能力必须有可回退路径，不允许"设个属性假装支持"；
-- 不修改 `external/mesa3d`：图形库以出树交叉编译的预编译产物交付，构建脚本与来源记录放在 `vendor/6xyun`。
+- 不修改 `external/mesa3d`：图形库以出树交叉编译的预编译产物交付，构建脚本与来源记录放在 `vendor/6xyun/source`。
 
 ## Goals / Non-Goals
 
@@ -53,7 +53,7 @@
 
 方案：**出树 meson 交叉编译 + vendor 内预编译交付**。
 
-- 构建工程放 `vendor/6xyun/hardware/gpu/mesa/`：交叉文件、`build.sh`、版本与哈希记录；
+- 构建工程放 `vendor/6xyun/source/hardware/gpu/mesa/`：交叉文件、`build.sh`、版本与哈希记录；
 - 源码只读引用树内 `external/mesa3d` 与 `external/libdrm`，不复制、不修改；
 - 先用同一份交叉文件把 libdrm 编到临时 sysroot，再构建 Mesa；arm64 与 arm 各用独立 sysroot/prefix，libdrm 与 Mesa 逐架构构建；
 - Mesa 关键参数：`-Dplatforms=android -Degl-native-platform=android -Dandroid-stub=true -Dplatform-sdk-version=<API> -Dgallium-drivers=panfrost -Dvulkan-drivers=panfrost -Dglx=disabled -Dgbm=disabled -Dopengl=false -Dgles1=enabled -Dgles2=enabled -Dxmlconfig=disabled -Dexpat=disabled -Dllvm=disabled -Dmesa-clc=system -Dprecomp-compiler=system -Dspirv-tools=disabled -Dvalgrind=disabled -Dzstd=disabled -Dtools= -Dbuild-tests=false -Degl-lib-suffix=_mesa -Dgles-lib-suffix=_mesa`；
@@ -161,7 +161,7 @@
 ## Migration Plan
 
 1. 内核：开 GPU 模块与 `gpu-sched`，验证 render node 与 devfreq。
-2. 用户态：先在 `vendor/6xyun/hardware/gpu/mesa/` 跑通出树构建（libdrm + Mesa），把五个库放进预编译目录并用 Soong 预编译模块交付；保留 ANGLE 回退；随后验证 SurfaceFlinger 合成。
+2. 用户态：先在 `vendor/6xyun/source/hardware/gpu/mesa/` 跑通出树构建（libdrm + Mesa），把五个库放进预编译目录并用 Soong 预编译模块交付；保留 ANGLE 回退；随后验证 SurfaceFlinger 合成。
 3. Vulkan：`PRODUCT_VULKAN_TYPE` 默认 `panfrost`，构建时自动注入 Bifrost 使能属性；用 `/vendor/bin/panvk_smoke` 跑 Vulkan 1.0 离屏 clear/copy 回读作为验收，已验证通过。
 4. 回退：重新构建 `ro.hardware.egl=angle` 并刷 vendor；Vulkan 用 `PRODUCT_VULKAN_TYPE=pastel`。
 

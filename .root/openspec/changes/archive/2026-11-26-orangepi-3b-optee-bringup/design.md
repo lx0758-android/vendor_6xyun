@@ -41,21 +41,21 @@ flowchart TB
 |---|---|
 | 可用的 TEE 信任根 | 闭源 BL32 虽然能让 TA 被加载（经特殊处理），但 TA 无法被调用；其验签信任厂商私有密钥，项目无法掌握 |
 | 自建 BL32 | 主线 OP-TEE `4.11.0-223-gb285235a0` 的 `plat-rockchip` **没有 rk3568/rk3566 flavor**，需要补平台支持 |
-| TEE 用户态客户端 | 源码已 vendor 到 `vendor/6xyun/tee/optee_lib_common`、`optee_lib_teec`、`optee_bin_supplicant`（3.13.0），分别由各自的 Android.bp 构建；尚未部署到设备 |
+| TEE 用户态客户端 | 源码已 vendor 到 `vendor/6xyun/source/tee/optee_lib_common`、`optee_lib_teec`、`optee_bin_supplicant`（3.13.0），分别由各自的 Android.bp 构建；尚未部署到设备 |
 | 用户 TA | 无 `/vendor/lib/optee_armtz`；门禁用最小 TA 源码当时已 vendor，由 dev kit 构建（门禁完成后该测试源码已从产品树移除） |
 | KeyMint TA | 闭源 BL32 内无 keymaster/keymint 痕迹 |
 | TEE 版 KeyMint HAL | 只有 `rust_nonsecure`（TA 与 HAL 同进程） |
 | 设备节点权限 | `crw------- root root`，HAL rc 为 `user nobody`，DAC 直接拒绝 |
 | SELinux 标签 | `u:object_r:device:s0`，未标为 `tee_device` |
-| VINTF | `device/6xyun/orangepi_3b/manifest.xml` 为空 |
+| VINTF | `vendor/6xyun/product/orangepi_3b/manifest.xml` 为空 |
 | 证明根 | `BOARD_AVB_ENABLE := false` |
 | 设备唯一密钥 | HUK 只读 OTP 偏移 `0x40`；空片回退零值，不写熔丝 |
 
 ### 约束
 
-- 不改上游 AOSP；确需改动走 `vendor/6xyun/patches/`。
+- 不改上游 AOSP；确需改动走 `vendor/6xyun/source/patches/`。
 - `optee_os` 是独立仓库，其 RK3568 flavor 直接在该仓库修改并提交；同时在
-  `vendor/6xyun/patches/optee_os/` 保留补丁作为留档与重建入口。
+  `vendor/6xyun/source/patches/optee_os/` 保留补丁作为留档与重建入口。
 - 当前 SELinux 为宽容模式（`androidboot.selinux=permissive`），但**宽容模式不绕过文件 DAC 权限**。
 - BL31 目前为 `DEBUG=1 LOG_LEVEL=40` 的调试构建。
 - 构建/刷写/设备验证由用户执行。
@@ -119,7 +119,7 @@ flowchart TD
 
 判定用最小 TA，而不是直接上 KeyMint TA，原因是：KeyMint TA 体积大、依赖安全存储与 RNG，失败时无法区分“签名被拒”和“其他环境问题”。最小 TA 能把失败原因收敛到签名策略与调用通路。
 
-门禁的落地形态（`vendor/6xyun/tee/`）：
+门禁的落地形态（`vendor/6xyun/source/tee/`）：
 
 - 客户端（`libteec`、`tee-supplicant`；门禁用的 hello_world 已移除）用 Soong + AOSP clang 构建，
   源码是上游 3.13.0 的原样拷贝；
@@ -141,7 +141,7 @@ flowchart TD
 plain 格式（`img_type=0`，`SHDR_TA`）布局为 `shdr | hash | sig | image`，不碰版本数据库。
 门禁里先用上游工具签 bootstrap 格式；若安全世界返回 `0xffff000f`（`TEE_ERROR_ITEM_NOT_FOUND`）
 而不是 `0xffff0008`（`TEE_ERROR_SECURITY`），说明**验签已经通过**，失败点在版本数据库/安全存储，
-此时用 `vendor/6xyun/tee/scripts/sign_ta.py` 重签为 plain 格式复测，把存储因素剥离出去。
+此时用 `vendor/6xyun/source/tee/scripts/sign_ta.py` 重签为 plain 格式复测，把存储因素剥离出去。
 
 **实测修正（重要）**：本设备闭源 BL32 在“签名不匹配”时返回的也是 `0xffff000f`，不是
 `0xffff0008`。因此不能用错误码区分“验签失败”和“找不到 TA”，必须结合 supplicant 日志
@@ -163,7 +163,7 @@ plain 格式（`img_type=0`，`SHDR_TA`）布局为 `shdr | hash | sig | image`�
 ### D3：在主线 OP-TEE 中直接新增 `rk3568` flavor
 
 源码改动**直接提交到** `$OPTEE_OS`；同一组改动以补丁形式
-留档在 `vendor/6xyun/patches/optee_os/0001-rk3568-platform-and-crypto.patch`
+留档在 `vendor/6xyun/source/patches/optee_os/0001-rk3568-platform-and-crypto.patch`
 （`git am` 可重放，补丁头部有中文说明）：
 
 - `core/arch/arm/plat-rockchip/conf.mk`：新增 flavor 段（4 核、GICv3、CE、TZDRAM/SHMEM、
@@ -337,16 +337,16 @@ flowchart LR
 
 | 组件 | 来源 | 固定版本 |
 |---|---|---|
-| KeyMint TA（含 TA 侧 channel） | `github.com/BayLibre/android_vendor_baylibre_optee_ta_rust` | 项目源码 `vendor/6xyun/tee/baylibre_ta_keymint` + `baylibre_ta_gatekeeper` |
-| KeyMint HAL | `github.com/BayLibre/android_hardware_baylibre_optee_rust` | 项目源码 `vendor/6xyun/tee/baylibre_hal_keymint` |
-| HAL 侧 channel | 同上 `android_vendor_baylibre_optee_ta_rust/optee_channel` | 项目副本 `vendor/6xyun/tee/baylibre_common_optee/optee_channel` |
-| TA 侧 `optee-utee` | `github.com/BayLibre/android_external_rust_teaclave-trustzone-sdk` | 项目副本 `vendor/6xyun/tee/baylibre_common_optee/lib_teaclave_sdk`（0.7.0） |
+| KeyMint TA（含 TA 侧 channel） | `github.com/BayLibre/android_vendor_baylibre_optee_ta_rust` | 项目源码 `vendor/6xyun/source/tee/baylibre_ta_keymint` + `baylibre_ta_gatekeeper` |
+| KeyMint HAL | `github.com/BayLibre/android_hardware_baylibre_optee_rust` | 项目源码 `vendor/6xyun/source/tee/baylibre_hal_keymint` |
+| HAL 侧 channel | 同上 `android_vendor_baylibre_optee_ta_rust/optee_channel` | 项目副本 `vendor/6xyun/source/tee/baylibre_common_optee/optee_channel` |
+| TA 侧 `optee-utee` | `github.com/BayLibre/android_external_rust_teaclave-trustzone-sdk` | 项目副本 `vendor/6xyun/source/tee/baylibre_common_optee/lib_teaclave_sdk`（0.7.0） |
 | `kmr-*` | 本树 `system/keymint` | Android 17 |
-| TA 源码（项目内副本） | `vendor/6xyun/tee/baylibre_ta_*` + `baylibre_common_optee` | 同步自 BayLibre `e77b124f` |
-| crates.io 依赖 | `vendor/6xyun/tee/baylibre_common_optee/lib_crates` | 由 TA 的 `Cargo.lock` 固化 |
-| TA 交付 | `vendor/6xyun/tee/prebuilts/<uuid>.ta` + `scripts/build_keymint_ta.sh` | AOSP 构建只安装预编译产物 |
+| TA 源码（项目内副本） | `vendor/6xyun/source/tee/baylibre_ta_*` + `baylibre_common_optee` | 同步自 BayLibre `e77b124f` |
+| crates.io 依赖 | `vendor/6xyun/source/tee/baylibre_common_optee/lib_crates` | 由 TA 的 `Cargo.lock` 固化 |
+| TA 交付 | `vendor/6xyun/source/tee/prebuilts/<uuid>.ta` + `scripts/build_keymint_ta.sh` | AOSP 构建只安装预编译产物 |
 | TA dev kit | 外部 `optee_os/out/arm-plat-rockchip/export-ta_arm64` | 构建期依赖，不入库；脚本检测并提示 |
-| HAL 交付 | `vendor/6xyun/tee/baylibre_hal_*`（源码） | AOSP 构建期编译，rc/xml 随模块安装 |
+| HAL 交付 | `vendor/6xyun/source/tee/baylibre_hal_*`（源码） | AOSP 构建期编译，rc/xml 随模块安装 |
 
 放弃 AOSP 方案的原因（均已实测核对）：
 
@@ -364,7 +364,7 @@ BayLibre 的 TA 基于同一个 AOSP 实现重写，但：
   KeyMint 的 HardwareAuthToken 共用同一信任根；
 - 使用 GP TEE Internal Core API（`optee-utee`）实现 `kmr_common::crypto`，不依赖 BoringSSL；
 - TA 用 `PTA_SYSTEM_DERIVE_TA_UNIQUE_KEY` 派生根密钥，直接受 HUK 影响；
-- TA 源码已按 crate 拆到 `vendor/6xyun/tee/baylibre_ta_*`，公用部分在 `baylibre_common_optee`，
+- TA 源码已按 crate 拆到 `vendor/6xyun/source/tee/baylibre_ta_*`，公用部分在 `baylibre_common_optee`，
   包括 `sdd_mgr=None`、合成 `BootInfo` 与 Cargo 路径适配；AOSP 构建不再在
   `out/` 里临时改写上游副本。
 
@@ -445,12 +445,12 @@ flowchart TD
 串口是最重要的判据：OP-TEE 自身会打印版本与初始化信息；`CFG_EARLY_CONSOLE=y`
 让它在 U-Boot 之前就能输出。Linux 侧的 `/dev/tee*`、`dmesg | grep optee` 作为二次确认。
 
-### D11：客户端源码 vendor 进 `vendor/6xyun`，不引入上游仓库
+### D11：客户端源码 vendor 进 `vendor/6xyun/source`，不引入上游仓库
 
 OP-TEE 客户端没有作为 AOSP 项目存在（树内无 `external/optee_client`），而本项目的约束是
-改动只落在 `device/6xyun/` 与 `vendor/6xyun/`。因此：
+改动只落在 `vendor/6xyun/product/` 与 `vendor/6xyun/source/`。因此：
 
-- 源码以固定版本原样拷贝到 `vendor/6xyun/tee/optee_lib_*` / `optee_bin_*`、`baylibre_*` 等目录，附 `UPSTREAM` 记录
+- 源码以固定版本原样拷贝到 `vendor/6xyun/source/tee/optee_lib_*` / `optee_bin_*`、`baylibre_*` 等目录，附 `UPSTREAM` 记录
   repo/tag/commit/许可证，避免依赖 `.repo/local_manifests` 与额外 sync；
 - 删除上游的 `Android.mk` 与 `tee_supplicant_android.mk`：AOSP 的 Make 扫描会自动包含
   树内任意 `Android.mk`，它们用旧式 `LOCAL_MULTILIB := both` 定义同名模块，会与 Soong
@@ -467,7 +467,7 @@ OP-TEE 客户端没有作为 AOSP 项目存在（树内无 `external/optee_clien
 - **只做外部预编译二进制**：最快，但不可复现，通过门禁后还要重新解决源码来源。
 
 最终选择：TA 出树构建后以预编译交付；HAL 与 HAL 侧 channel 以源码随 AOSP 构建；
-Teaclave SDK、TA 源码与 vendored crates 全部本地化到 `vendor/6xyun/tee/`，不再依赖
+Teaclave SDK、TA 源码与 vendored crates 全部本地化到 `vendor/6xyun/source/tee/`，不再依赖
 `vendor/baylibre`、`external/rust` 的 repo 项目。
 
 ## 门禁结论（实测，闭源 BL32）

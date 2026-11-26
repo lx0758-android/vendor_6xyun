@@ -454,12 +454,12 @@ $ top -H -b -n 1 -p $(pidof android.hardware.media.c2-service-6xyun)
 
 | 仓库 | 机制 | 说明 |
 | --- | --- | --- |
-| `kernel-6.18/common` | 板级提交 + 补丁序列 | 上游 183 补丁合并为一个提交；板级适配（设备树、KMI、selection、参数集、sli_crs、RGBA）合入同一个提交；`vendor/6xyun/patches/kernel/rkvenc-v1/` 保存增量副本用于对照 |
-| `external/v4l2_codec2` | 本地补丁 | 三个文件的改动保存在 `vendor/6xyun/patches/aosp/external/v4l2_codec2/`，由 `apply-patches.sh` 幂等应用；上游不提交本地修改 |
-| `vendor/6xyun` | 独立仓库 | `EncoderUsageOverride`、Codec2 服务、补丁目录都提交在这里 |
+| `kernel-6.18/common` | 板级提交 + 补丁序列 | 上游 183 补丁合并为一个提交；板级适配（设备树、KMI、selection、参数集、sli_crs、RGBA）合入同一个提交；`vendor/6xyun/source/patches/kernel/rkvenc-v1/` 保存增量副本用于对照 |
+| `external/v4l2_codec2` | 本地补丁 | 三个文件的改动保存在 `vendor/6xyun/source/patches/aosp/external/v4l2_codec2/`，由 `apply-patches.sh` 幂等应用；上游不提交本地修改 |
+| `vendor/6xyun/source` | 独立仓库 | `EncoderUsageOverride`、Codec2 服务、补丁目录都提交在这里 |
 
 不采用 overlay 或 vendor fork 的原因：overlay 覆盖完整文件，上游仍然显示
-修改；vendor fork 会触发 Soong 的 visibility 问题（`vendor/6xyun` 是软链接，
+修改；vendor fork 会触发 Soong 的 visibility 问题（`vendor/6xyun/source` 是软链接，
 模块路径被规范化成 `device/...`，不在 `libchrome` 的允许范围内）。补丁方式
 只在上游工作区留下 `git apply` 的三处修改，`repo sync` 后自动重放，
 rebase 前执行 `git checkout -- .` 即可恢复干净。

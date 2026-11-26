@@ -1,0 +1,4 @@
+# TEE 持久化目录由 init 在 post-fs-data 创建：
+#   vendor/6xyun/source/tee/client/tee-supplicant.rc
+# 目标是 tee_data_file 类型，需要单独的创建权限。
+allow init tee_data_file:dir create_dir_perms;

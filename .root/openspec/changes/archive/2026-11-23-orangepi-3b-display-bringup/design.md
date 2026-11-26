@@ -11,7 +11,7 @@
 - AOSP 6.18 已有 `panel-raspberrypi-touchscreen.c`，其 modeline 是 Raspberry Pi 固件值：`htotal = 800 + 1 + 2 + 46`（849）、`vtotal = 510`、`clock = 25979400 / 1000`，即精确 60Hz；该值在本板的克隆面板上会造成横移与颜色通道错位，需要改为短水平消隐（804）。
 - 触摸：AOSP 6.18 树内 `edt-ft5x06.c` 已支持 `focaltech,ft5426`（`:1525`），自带 `INPUT_MT_DIRECT`（`:1327`）与 PM ops（`:1472`），但驱动要求有效 IRQ；本板没有引出 INT，因此不能直接使用，需轮询驱动。
 - 多显示：`drm_hwcomposer` 的 `DrmConnector::IsInternal()` 已把 DSI 当内部显示，`DrmHwc` 维护多显示映射并处理热插拔；DSI 与 HDMI 可以同时存在。
-- 设备树交付：AOSP 侧 boot.img 打包的是**多个 base DTB**（`device/6xyun/orangepi_3b/BoardConfig.mk:86-92`），U-Boot 按板版本选择 `adtb_idx=0/1`（`u-boot/boot/image-fdt.c:590`、`u-boot/board/xunlong/orangepi-3b-rk3566/orangepi-3b-rk3566.c:13-14,63-64`），当前启动链不使用设备树 overlay。因此显示节点必须写进 base DTS。
+- 设备树交付：AOSP 侧 boot.img 打包的是**多个 base DTB**（`vendor/6xyun/product/orangepi_3b/BoardConfig.mk:86-92`），U-Boot 按板版本选择 `adtb_idx=0/1`（`u-boot/boot/image-fdt.c:590`、`u-boot/board/xunlong/orangepi-3b-rk3566/orangepi-3b-rk3566.c:13-14,63-64`），当前启动链不使用设备树 overlay。因此显示节点必须写进 base DTS。
 
 约束：
 
@@ -64,7 +64,7 @@
 - 板级 fragment 增加 `CONFIG_DRM_PANEL_RASPBERRYPI_TOUCHSCREEN=m`、`CONFIG_PHY_ROCKCHIP_INNO_DSIDPHY=m`、`CONFIG_TOUCHSCREEN_RASPITS_FT5426=m`；
 - `rockchipdrm.ko` 已经包含 VOP2、DW-HDMI 与 DW-DSI host（`drivers/gpu/drm/rockchip/Makefile:9-22`），无需新增 bool；`CONFIG_DRM_MIPI_DSI` 已在 GKI vmlinux 内建；
 - 把 `panel-raspberrypi-touchscreen.ko`、`phy-rockchip-inno-dsidphy.ko`、`raspits_ft5426.ko` 写入 `_ORANGEPI3B_MODULE_OUTS`；
-- 面板模块会用到 `drm_panel_add/remove`、`__devm_drm_panel_alloc`、`of_find_mipi_dsi_host_by_node`、`mipi_dsi_device_register_full/unregister`、`mipi_dsi_attach/detach` 等符号；当前 `gki/aarch64/symbols/6xyun` 未全部登记，构建/加载报缺符号时用 `device/6xyun/common/tools/update_kmi_symbols.py` 从日志提取并补齐，再重新构建；
+- 面板模块会用到 `drm_panel_add/remove`、`__devm_drm_panel_alloc`、`of_find_mipi_dsi_host_by_node`、`mipi_dsi_device_register_full/unregister`、`mipi_dsi_attach/detach` 等符号；当前 `gki/aarch64/symbols/6xyun` 未全部登记，构建/加载报缺符号时用 `vendor/6xyun/product/common/tools/update_kmi_symbols.py` 从日志提取并补齐，再重新构建；
 - `CONFIG_INPUT_TOUCHSCREEN`、`CONFIG_INPUT_EVDEV` 已在 GKI 内建，不需要改 `gki_defconfig`。
 
 ### D4：FT5426 触摸驱动按轮询交付并修正已知缺陷
@@ -119,7 +119,7 @@
 - 现象：DSI 已是 `connected` + `800x480`，但 `drmhwc` 打印 `DRM/KMS master access required` 后进入 headless 假显示（1024x768），所有 CRTC 保持 `enable=0`，屏幕黑；
 - 根因：内核在第一个打开 card 节点的进程上隐式成为 master（`drm_auth.c` 的 `drm_master_open()` → `drm_new_set_master()`）。`cros_gralloc_driver.cc` 的 `init_try_nodes()` 先试 render 节点，失败后退到 card 节点；本机 `renderD128` 是 panfrost，minigbm 无对应 backend，于是退到 `card1`（rockchip dumb backend）并永久持有 master；HWC 的 `drmSetMaster()` 因 `dev->master` 非空返回 `-EBUSY`（`DrmDevice.cpp:116-119`）；
 - dumb buffer 相关 ioctl 都带 `DRM_RENDER_ALLOW`（`drm_ioctl.c:707-709`），gralloc 不需要 master；
-- 处理：按同仓库 `minigbm_helpers.c:330-337` 已有的做法，在 `cros_gralloc_driver.cc` 打开 card 节点后调 `drmIsMaster()`/`drmDropMaster()`；上游改动以 `vendor/6xyun/patches/aosp/external/minigbm/0001-cros-gralloc-drop-drm-master.patch` 管理，由 `device/6xyun/apply-patches.sh` 幂等应用；
+- 处理：按同仓库 `minigbm_helpers.c:330-337` 已有的做法，在 `cros_gralloc_driver.cc` 打开 card 节点后调 `drmIsMaster()`/`drmDropMaster()`；上游改动以 `vendor/6xyun/source/patches/aosp/external/minigbm/0001-cros-gralloc-drop-drm-master.patch` 管理，由 `vendor/6xyun/.hook/patches.py` 幂等应用；
 - 验证：`/sys/kernel/debug/dri/1/clients` 中 gralloc 进程不再是 master，`drmhwc` 出现 `Attaching pipeline 'DSI-1' ... (Primary)`，对应 CRTC `enable=1`。
 
 ### D9：硬件编码在 800x480 下的 plane size 不一致
@@ -127,7 +127,7 @@
 - 现象：DSI 点亮后 `scrcpy` / `screenrecord` 都用 `c2.v4l2.avc.encoder` 失败，`VIDIOC_QBUF` 返回 `EINVAL`；
 - 证据：驱动 `S_FMT` 协商 `fourcc=AR24 800x480 bpl=3328 sizeimage=1597440`，而 `v4l2_codec2` 提交的 plane length 是 `3200*480=1536000`；videobuf2 在 `__prepare_dmabuf()` 里用 `plane->length < min_length` 直接返回 `-EINVAL`（`videobuf2-core.c:1413-1419`），发生在驱动的 `buf_prepare` 之前；
 - 根因：minigbm 的 dumb buffer 分配把宽度按 64 像素对齐（`drv_helpers.c` 的 `MESA_LLVMPIPE_TILE_SIZE`），800 不是 64 的倍数，真实 pitch 为 `ALIGN(800,64)*4=3328`；`v4l2_codec2` 的单平面路径用 `allocationSize()` 假设紧凑 stride。1024/1920 等 64 对齐宽度不会暴露，因此此前在 1024x768 的 headless 显示下正常；
-- 处理：`v4l2_codec2` 单平面路径改用 S_FMT 协商出的 `sizeimage`（`mInputLayout->mPlanes[0].mSize`）与紧凑大小中的较大值作为 plane size，`bytesused` 保持实际数据长度；上游改动以 `vendor/6xyun/patches/aosp/external/v4l2_codec2/0003-v4l2-encoder-plane-size.patch` 管理；
+- 处理：`v4l2_codec2` 单平面路径改用 S_FMT 协商出的 `sizeimage`（`mInputLayout->mPlanes[0].mSize`）与紧凑大小中的较大值作为 plane size，`bytesused` 保持实际数据长度；上游改动以 `vendor/6xyun/source/patches/aosp/external/v4l2_codec2/0003-v4l2-encoder-plane-size.patch` 管理；
 - 该问题与 DRM master 无关：PRIME 导出/导入和 dumb buffer 的 ioctl 都只要求 `DRM_RENDER_ALLOW`（`drm_ioctl.c:679-680,707-709`）。
 
 ### D10：HPD 抖动时不得向客户端暴露"无法出图"的 HDMI 显示
@@ -135,7 +135,7 @@
 - 现象：HDMI 已识别（EDID 与模式齐全），但接上后要么一直无信号，要么偶发"突然有输出"；`dumpsys SurfaceFlinger` 里 HDMI 屏的 `activeMode` 变成 `1024x768@60 hdrOutputType=SYSTEM`；
 - 证据：`DisplayDeviceRepository` 每 1~2 秒输出一次 `Display device added/removed`，`PHY irq` 里 `PHY_STAT0` 的 HPD 位反复跳变；`drmhwc` 每帧打印 `AtomicSetState: Invalid display frame or source crop`、`Composite failed for pipeline HDMI-A-1`、`Failed to commit pset ret=-22`；
 - 根因（两层）：① `ResourceManager::UpdateFrontendDisplays()` 已经 probe 过连接器，`HwcDisplayConfigs::Init()` 又 probe 一次，热插拔在两次 probe 之间抖动时第二次拿到 0 个模式，`Init()` 失败后 `hwc_configs` 里只剩 `GenFakeMode(0,0)` 生成的 1024x768 占位模式；② `HwcDisplay::SetPipeline()` 在 `Init()` 失败后仍向客户端上报 `kConnected`，SurfaceFlinger 于是拿到一块只有占位模式的屏。该显示从未成功提交过 `display_mode`，`DrmAtomicStateManager::whole_display_rect_` 为空，client target 层每帧被判 `-EINVAL`，永远不出图；
-- 处理：`HwcDisplayConfigs::Init()` 改为复用已 probe 的模式、仅在为空时才重新 probe；`HwcDisplay::SetPipeline()` 在 `Init()` 失败时清理管线并上报 `kDisconnected`（主显示除外）；`DrmHwc::BindDisplay()` 与 `ResourceManager::UpdateFrontendDisplays()` 在失败时保持连接器未绑定，等下一次热插拔重试；上游改动以 `vendor/6xyun/patches/aosp/external/drm_hwcomposer/0001-drmhwc-drop-unusable-displays.patch` 管理；
+- 处理：`HwcDisplayConfigs::Init()` 改为复用已 probe 的模式、仅在为空时才重新 probe；`HwcDisplay::SetPipeline()` 在 `Init()` 失败时清理管线并上报 `kDisconnected`（主显示除外）；`DrmHwc::BindDisplay()` 与 `ResourceManager::UpdateFrontendDisplays()` 在失败时保持连接器未绑定，等下一次热插拔重试；上游改动以 `vendor/6xyun/source/patches/aosp/external/drm_hwcomposer/0001-drmhwc-drop-unusable-displays.patch` 管理；
 - 验证：反复插拔 HDMI、给显示器断电再上电，HDMI 屏在 `dumpsys SurfaceFlinger` 中要么是真实 EDID 模式，要么干脆不出现；不应再出现 1024x768/SYSTEM 占位模式与 `Invalid display frame or source crop`；
 - 兜底策略：若压测后 HPD 抖动依旧频繁（几百毫秒级的反复跳变），下一步再给内核侧 `dw-hdmi` 的 HPD 加去抖，当前先由 HWC 侧兜底，避免一次改动同时动内核与 HWC。
 
@@ -145,7 +145,7 @@
 
 - 需求：本机只有触摸输入、没有物理按键，必须常驻屏幕内系统栏；
 - 事实链（为什么三键模式下一个栏都没有）：
-  - `config_showNavigationBar` 已用静态 RRO 覆盖为 `true`（`device/6xyun/orangepi_3b/overlay/frameworks/base/core/res/res/values/config.xml`），`cmd overlay lookup` 也返回 `true`，但屏上无栏；
+  - `config_showNavigationBar` 已用静态 RRO 覆盖为 `true`（`vendor/6xyun/product/orangepi_3b/overlay/frameworks/base/core/res/res/values/config.xml`），`cmd overlay lookup` 也返回 `true`，但屏上无栏；
   - `NavigationBarControllerImpl.supportsTaskbar()`（`frameworks/base/packages/SystemUI/src/com/android/systemui/navigationbar/NavigationBarControllerImpl.java`）为 `mIsLargeScreen || !mIsPhone || enableTaskbarOnPhones()`；本机 800x480/160dpi（`smallestScreenWidthDp=480`）不是大屏、不是折叠屏，唯一成立的分支是 aconfig flag `com.android.wm.shell.enable_taskbar_on_phones`（cp2a 继承 `bp1a` 的 `ENABLED`），于是 SystemUI 移除导航栏、改初始化 `TaskbarDelegate`；
   - 而 Launcher 是否真正绘制 Taskbar 由 `DeviceProperties.kt` 的 `isTaskbarPresent = (isLargeScreen || (taskbarOrBubbleBarOnPhones && isGestureMode)) && isTaskbarDrawnInProcess` 决定；本机 `isLargeScreen=false`、`navigation_mode=0`（三键）、`enable_tiny_taskbar`/`enable_bubble_bar_on_phones` 均未开，于是 Launcher 不创建 Taskbar；
   - 结果：SystemUI 移除了导航栏并把位置让给 Taskbar，Taskbar 又没人绘制；
@@ -159,11 +159,11 @@
 
 - 处理（**只在设备侧**，不改上游）：
   - 导航模式：设备 overlay 增加 `<integer name="config_navBarInteractionMode">2</integer>`（2 = 全手势）。SystemUI `NavigationModeController.getCurrentInteractionMode()` 与 Launcher `WindowManagerProxy.getNavigationMode()` 读的都是这个资源，一处覆盖两处同时生效；
-  - aconfig 值集：利用 AOSP 支持的厂商发布配置扩展点，在 `device/6xyun/orangepi_3b/release/` 下与 AOSP 同名贡献 `release_configs/cp2a.textproto`，追加一个值集，把 `enable_taskbar_on_phones` 与 `enable_tiny_taskbar` 都显式置为 `ENABLED`；两者必须成对：只开前者是"D11 现象"，只开后者会同时出现手势条和 Taskbar；
-  - 依据：`build/make/core/release_config.mk` 用 `device/*/*/release/release_config_map.textproto` 通配符加载；`release_configs.go` 的 `Finalize()` 按 map 顺序合并同名 release config 的贡献（`build/release` 在前，`device/` 在后），`release_config.go:283-291` 把值集按序去重拼进 `RELEASE_ACONFIG_VALUE_SETS`，aconfig 工具（`build/make/tools/aconfig/aconfig/src/commands.rs`）按 `--values` 顺序解析、同名 flag 后值覆盖前值；目录结构与自检命令见 `device/6xyun/orangepi_3b/release/README.md`；
+  - aconfig 值集：利用 AOSP 支持的厂商发布配置扩展点，在 `vendor/6xyun/product/orangepi_3b/release/` 下与 AOSP 同名贡献 `release_configs/cp2a.textproto`，追加一个值集，把 `enable_taskbar_on_phones` 与 `enable_tiny_taskbar` 都显式置为 `ENABLED`；两者必须成对：只开前者是"D11 现象"，只开后者会同时出现手势条和 Taskbar；
+  - 依据：`build/make/core/release_config.mk` 用 `device/*/*/release/release_config_map.textproto` 通配符加载；`release_configs.go` 的 `Finalize()` 按 map 顺序合并同名 release config 的贡献（`build/release` 在前，`device/` 在后），`release_config.go:283-291` 把值集按序去重拼进 `RELEASE_ACONFIG_VALUE_SETS`，aconfig 工具（`build/make/tools/aconfig/aconfig/src/commands.rs`）按 `--values` 顺序解析、同名 flag 后值覆盖前值；目录结构与自检命令见 `vendor/6xyun/product/orangepi_3b/release/README.md`；
   - 这两个 flag 都是编译期常量：改完需重新构建包含 SystemUI 与 Launcher 的分区（`systemimage`），仅重刷 `product` 不够；导航模式资源属于 framework-res，随 `systemimage` 重建；
 - 回退到三键导航：把 overlay 的 `config_navBarInteractionMode` 改为 `0`，并把值集里的两个 flag 都改为 `DISABLED`（三键模式下 `enable_tiny_taskbar` 本身不参与判定，一并关掉是为了与 README 的切换表保持一致），仅重刷 `product` 不够，仍需重建 `systemimage`；
-- 三种系统栏形态（手势 + Taskbar / 仅手势条 / 三键）的完整切换表与验证命令见 `device/6xyun/orangepi_3b/release/README.md` 的「系统栏形态切换」一节。
+- 三种系统栏形态（手势 + Taskbar / 仅手势条 / 三键）的完整切换表与验证命令见 `vendor/6xyun/product/orangepi_3b/release/README.md` 的「系统栏形态切换」一节。
 
 ### D12：recovery 的 minui 只支持 4 字节像素，必须显式配 pixel_format
 
@@ -172,14 +172,14 @@
 - 定位过程：recovery 的 minui 错误只写 `/tmp/recovery.log`、不进 kmsg，先临时加了 SIGSEGV handler 把 `pc`/`si_addr`/`/proc/self/maps` 打到 kmsg，再对**同一次构建**的 `librecovery_ui.so` 反汇编，命中 `gr_clear()` 里的 `str w10, [x0, x12, lsl #2]`；
 - 根因：`gr_clear()`/`gr_blit()`/`gr_text()` 全按 `uint32_t` 逐像素写入，而 minui 只支持 4 字节像素（`gr_init()` 里 `if (pixel_bytes != 4)` 只打印警告不中止）。本机未设置 `ro.minui.pixel_format`，`GRSurfaceDrm::Create()` 回落到 `DRM_FORMAT_RGB565`（2 字节/像素），于是 `gr_clear()` 每行写 3200 字节而非 1600，整屏多写 768000 字节，越过 dumb buffer 的映射末尾后写入相邻只读页 → SIGSEGV。实测 `surface size=768000(0xBB800)`、`data=0x76eea09000`，崩溃地址 `0x76eeac5000` 正是 `data+size` 按页对齐后的下一页；
 - 为什么加显示后才暴露：之前 recovery 只有 HDMI 一个连接器，HDMI 未接时 `gr_init()` 找不到可用显示并退到 `StubRecoveryUI`，根本不走 DRM 绘制；DSI 让 minui 真正建起 dumb buffer，才开始写像素；
-- 处理：用 AOSP 预留的板级变量指定像素格式，`device/6xyun/orangepi_3b/BoardConfig.mk` 增加 `TARGET_RECOVERY_PIXEL_FORMAT := BGRA_8888`；`build/make/core/sysprop_config.mk` 会把它转成 `ro.minui.pixel_format` 写进 `ADDITIONAL_VENDOR_PROPERTIES`，随 `vendor/build.prop` 进入 `prop.default`。`BGRA` 与 `gr_color()` 的 `ARGB8888` 字节序一致且为 4 字节，不改上游；
+- 处理：用 AOSP 预留的板级变量指定像素格式，`vendor/6xyun/product/orangepi_3b/BoardConfig.mk` 增加 `TARGET_RECOVERY_PIXEL_FORMAT := BGRA_8888`；`build/make/core/sysprop_config.mk` 会把它转成 `ro.minui.pixel_format` 写进 `ADDITIONAL_VENDOR_PROPERTIES`，随 `vendor/build.prop` 进入 `prop.default`。`BGRA` 与 `gr_color()` 的 `ARGB8888` 字节序一致且为 4 字节，不改上游；
 - 验证：`adb reboot fastboot` 能进 fastbootd，`adb reboot recovery` 能进 recovery 并可用 `adb shell`；`getprop ro.minui.pixel_format` 为 `BGRA_8888`；若颜色异常（红蓝互换）则改用 `ABGR_8888`，崩溃与否则只取决于字节数。
 
 ### D13：800x480 下 recovery 菜单按可用高度绘制并支持滚动
 
 - 现象：recovery 界面能正常显示，但屏幕底部的菜单项被裁掉（800x480 横屏）；
 - 计算依据：minui 每个文本行 `char_height_ + 4 = 26px`；标题由 `ro.build.fingerprint` 按 `:` 拆成 3 段、加上 `Android Recovery` 共 4 行（104px）；主菜单 13 项 × 26px + 帮助 1 行 + 上下横线约 484px，超过 480px，`DrawItems()` 直接从 `y` 往下画，超出的条目不会被绘制；
-- 处理：用 AOSP 预留的 `TARGET_RECOVERY_UI_LIB` 提供设备侧 UI（`vendor/6xyun/bootable/recovery/`）：`ScreenRecoveryUI(true)` 开启可滚动菜单、`SetTitle()` 只保留「Android Recovery」与版本行（省 52px）、重写 `CreateMenu()` 按真实剩余像素计算可见行数，超出部分交给菜单滚动并显示 `Current item: x/y`；
+- 处理：用 AOSP 预留的 `TARGET_RECOVERY_UI_LIB` 提供设备侧 UI（`vendor/6xyun/source/bootable/recovery/`）：`ScreenRecoveryUI(true)` 开启可滚动菜单、`SetTitle()` 只保留「Android Recovery」与版本行（省 52px）、重写 `CreateMenu()` 按真实剩余像素计算可见行数，超出部分交给菜单滚动并显示 `Current item: x/y`；
 - 滚动带来的行为差异：`TextMenu::Select()` 只在**不可滚动**时才做首尾回绕，滚动模式下 `sel >= count` 会钳在最后一项，于是「在最后一项按“下”回到第一项」失效。设备侧 `WrapTextMenu` 在越界时先回绕到合法下标、再交给 `TextMenu::Select()`（让 `menu_start_` 继续跟随），两种行为都保留；不改 `bootable/recovery`；
 - 验证：`adb reboot recovery` 后菜单最后一项（Power off）可见或可用音量键滚动到达，底部不再有被裁掉的条目；在最后一项按“下”能回到第一项；`adb reboot fastboot` 的 fastbootd 界面不受影响。
 

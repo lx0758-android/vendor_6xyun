@@ -18,7 +18,7 @@
 - **内核驱动**：回移 RKVENC v1 的 DT binding、stateful V4L2 编码驱动与 OPP/调频支持；跳过 RV1126 专用的设备树与 NPU 绑定部分。
 - **设备树**：在 RK356x SoC dtsi 中补 `rkvenc` 与 `rkvenc_mmu` 节点（`0xfdf40000` / `0xfdf40f00`，`RK3568_PD_RKVENC`），板级 dts 打开节点并配置三路时钟与复位。
 - **内核配置**：板级 fragment 开启 `CONFIG_VIDEO_ROCKCHIP_RKVENC=m`，模块登记进 `_ORANGEPI3B_MODULE_OUTS`，随厂商启动镜像交付。
-- **Codec2 组件**：复用 `external/v4l2_codec2` 的编码实现，封装成 AIDL Codec2 store（`c2.v4l2.avc.encoder`、`c2.v4l2.hevc.encoder`）；对上游的改动以补丁形式保存在 `vendor/6xyun/patches/aosp/`，上游目录保持干净，便于 fetch/rebase。不引入 `libmpp`，不改 `media.c2.hal.selection`。
+- **Codec2 组件**：复用 `external/v4l2_codec2` 的编码实现，封装成 AIDL Codec2 store（`c2.v4l2.avc.encoder`、`c2.v4l2.hevc.encoder`）；对上游的改动以补丁形式保存在 `vendor/6xyun/source/patches/aosp/`，上游目录保持干净，便于 fetch/rebase。不引入 `libmpp`，不改 `media.c2.hal.selection`。
 - **输入格式**：驱动额外支持 `V4L2_PIX_FMT_ABGR32` 并配置硬件 CSC；Codec2 优先请求 `ARGB` 输入，格式一致时零拷贝，省掉 libyuv 的 CPU 转换。驱动不支持时自动回退到 NV12M/NV12。
 - **系统接入**：新增 `media_codecs_c2.xml` 声明 H.264 与 HEVC 硬件编码器；补 `/dev/video*` 的 ueventd 与 sepolicy 标签。
 - **HEVC 编码**：驱动已在同一 capture 格式表中声明 `V4L2_PIX_FMT_HEVC`，HEVC 只是用户态扩展：新增 `c2.v4l2.hevc.encoder`、`configureH265()` 与 HEVC CSD 提取，不新增内核改动。
@@ -41,6 +41,6 @@
 ## Impact
 
 - 内核：板级 fragment、`rk356x-base.dtsi` 与板级 dts、`drivers/media/platform/rockchip/rkvenc/`（回移）、模块清单与 KMI。
-- 厂商实现：`vendor/6xyun/hardware/media/codec2/` 下的 AIDL store、usage 覆盖，以及 `vendor/6xyun/patches/aosp/external/v4l2_codec2/` 的本地补丁。
-- 设备配置：`device/6xyun/orangepi_3b/` 的 `media_codecs_c2.xml`、sepolicy、ueventd。
+- 厂商实现：`vendor/6xyun/source/hardware/media/codec2/` 下的 AIDL store、usage 覆盖，以及 `vendor/6xyun/source/patches/aosp/external/v4l2_codec2/` 的本地补丁。
+- 设备配置：`vendor/6xyun/product/orangepi_3b/` 的 `media_codecs_c2.xml`、sepolicy、ueventd。
 - 风险：该驱动为 2026-11 的 RFC，1080p 的 stride/对齐尚未实机验证；需要以回退矩阵保证编码失败时系统仍可使用软件编码。

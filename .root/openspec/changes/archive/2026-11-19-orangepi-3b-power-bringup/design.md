@@ -92,8 +92,8 @@
 
 厂商实现的目录约定：
 
-- 源码统一放 `vendor/6xyun/hardware/<component>/`，不按设备名分组；
-- 产品配置在 `device/6xyun/orangepi_3b/`，与厂商实现分离。
+- 源码统一放 `vendor/6xyun/source/hardware/<component>/`，不按设备名分组；
+- 产品配置在 `vendor/6xyun/product/orangepi_3b/`，与厂商实现分离。
 
 HAL 配置文件的命名规范：
 
@@ -133,7 +133,7 @@ HAL 配置文件的命名规范：
 
 用户态：
 
-- 在 `vendor/6xyun/hardware/lights/` 实现本地 AIDL lights HAL，复用 `android.hardware.light-V3-ndk` 与 `libbinder_ndk`；
+- 在 `vendor/6xyun/source/hardware/lights/` 实现本地 AIDL lights HAL，复用 `android.hardware.light-V3-ndk` 与 `libbinder_ndk`；
 - 只声明一颗灯，类型为 `NOTIFICATIONS`，`minUpdatePeriodMillis = 0`（不支持动画），`getLights()` 与 `setLightState()` 的能力保持一致；
 - 写 brightness 前把 `/sys/class/leds/<label>/trigger` 切到 `none`，通知清除（颜色为 0 且无闪烁）后切回 `heartbeat`；
 - 颜色按亮度取最大值映射到 `brightness`（单色灯不支持真实颜色），闪烁请求在本期不支持，返回未支持而不是假装成功；
@@ -163,7 +163,7 @@ HAL 配置文件的命名规范：
 方案：
 
 - 不新增伪造的 `power_supply` 内核节点；
-- 在 `vendor/6xyun/hardware/health/` 实现本地 Health HAL，复用 `libhealth_aidl_impl`（`vendor: true`）与 `Health` 基类，覆盖 `UpdateHealthInfo()`：
+- 在 `vendor/6xyun/source/hardware/health/` 实现本地 Health HAL，复用 `libhealth_aidl_impl`（`vendor: true`）与 `Health` 基类，覆盖 `UpdateHealthInfo()`：
   - `chargerAcOnline = true`，其余 charger 类型为 false；
   - `batteryPresent = false`；
   - `batteryStatus = NOT_CHARGING`；
@@ -192,7 +192,7 @@ HAL 配置文件的命名规范：
 
 方案：
 
-- 在 `device/6xyun/orangepi_3b/overlay/frameworks/base/core/res/res/values/config.xml` 设置：
+- 在 `vendor/6xyun/product/orangepi_3b/overlay/frameworks/base/core/res/res/values/config.xml` 设置：
   - `config_useAutoSuspend=false`
   - `config_enableAutoPowerModes=true`
 - 在 `ProductConfig.mk` 用 `PRODUCT_PACKAGE_OVERLAYS` 把 overlay 注入 framework-res 的编译；

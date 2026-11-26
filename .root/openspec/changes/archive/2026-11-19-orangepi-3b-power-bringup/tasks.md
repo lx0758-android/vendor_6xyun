@@ -2,8 +2,8 @@
 
 ## 1. 电源 HAL
 
-- [x] 1.1 在 `vendor/6xyun/hardware/power/` 实现 AIDL Power HAL：模式落到 cpufreq、boost 落到 uclamp、hint session 落到线程 uclamp；rc 与 VINTF fragment 命名为 `android.hardware.power-service.6xyun.rc` / `.xml`，服务名 `vendor.power-default`
-- [x] 1.2 在 `device/6xyun/orangepi_3b/ProductConfig.mk` 用真实实现替换 `android.hardware.power-service.example`，并确认厂商实现目录在产品 Soong 命名空间中可见
+- [x] 1.1 在 `vendor/6xyun/source/hardware/power/` 实现 AIDL Power HAL：模式落到 cpufreq、boost 落到 uclamp、hint session 落到线程 uclamp；rc 与 VINTF fragment 命名为 `android.hardware.power-service.6xyun.rc` / `.xml`，服务名 `vendor.power-default`
+- [x] 1.2 在 `vendor/6xyun/product/orangepi_3b/ProductConfig.mk` 用真实实现替换 `android.hardware.power-service.example`，并确认厂商实现目录在产品 Soong 命名空间中可见
 - [x] 1.3 init 为 `policy0/scaling_*` 与每 CPU `uclamp.min` 设置 system 可写权限
 - [x] 1.4 为新服务二进制补 SELinux 执行文件标签
 - [x] 1.5 验证服务与 VINTF 注册：`dumpsys power` 无 HAL 缺失告警，`service check android.hardware.power.IPower/default` 返回 found（本树 `lshal` 只枚举 HIDL，AIDL 服务不能用它验证）
@@ -43,15 +43,15 @@
 - [x] 5.2 将 `drivers/leds/leds-gpio.ko` 登记到 `_ORANGEPI3B_MODULE_OUTS`；`ledtrig-heartbeat` 依赖的 KMI 符号不可用，改为内建到 `gki_defconfig`
 - [x] 5.3 设备树为 `led-0` 增加稳定 `label`，保留 `default-state` 与 `linux,default-trigger`
 - [x] 5.4 验证内核 LED：`/sys/class/leds/<label>/` 存在，`trigger` 中 heartbeat 已绑定，亮度可控
-- [x] 5.5 在 `vendor/6xyun/hardware/lights/` 实现 AIDL lights HAL：单灯、`NOTIFICATIONS`、无动画，写 brightness 前切 trigger 到 `none`，空闲恢复 heartbeat
-- [x] 5.6 在 `device/6xyun/orangepi_3b/ProductConfig.mk` 加入 HAL 包，补服务 rc（`android.hardware.lights-service.6xyun.rc`）、VINTF 声明（`android.hardware.lights-service.6xyun.xml`），并在 `device/6xyun/orangepi_3b/sepolicy/file_contexts` 增加本地二进制的 `hal_light_default_exec` 标签
+- [x] 5.5 在 `vendor/6xyun/source/hardware/lights/` 实现 AIDL lights HAL：单灯、`NOTIFICATIONS`、无动画，写 brightness 前切 trigger 到 `none`，空闲恢复 heartbeat
+- [x] 5.6 在 `vendor/6xyun/product/orangepi_3b/ProductConfig.mk` 加入 HAL 包，补服务 rc（`android.hardware.lights-service.6xyun.rc`）、VINTF 声明（`android.hardware.lights-service.6xyun.xml`），并在 `vendor/6xyun/product/orangepi_3b/sepolicy/file_contexts` 增加本地二进制的 `hal_light_default_exec` 标签
 - [x] 5.7 验证 HAL：`service check android.hardware.light.ILights/default` 返回 found；通知触发时灯被点亮，通知清除后回到 heartbeat
 - [x] 5.8 把 LED 真实 sysfs 路径标为 `sysfs_leds`：`genfscon sysfs /devices/platform/leds u:object_r:sysfs_leds:s0`
 
 ## 6. 直接供电与无电池
 
-- [x] 6.1 在 `vendor/6xyun/hardware/health/` 实现本地 Health HAL：复用 `libhealth_aidl_impl`，覆盖 `UpdateHealthInfo()` 报告 AC 在线、电池不存在、容量等级 `UNSUPPORTED`
-- [x] 6.2 在 `device/6xyun/orangepi_3b/ProductConfig.mk` 用本地实现替换 `android.hardware.health-service.example`，补服务 rc（`android.hardware.health-service.6xyun.rc`）、VINTF（`android.hardware.health-service.6xyun.xml`，`android.hardware.health` 版本 5），并在 `device/6xyun/orangepi_3b/sepolicy/file_contexts` 增加 `hal_health_default_exec` 标签
+- [x] 6.1 在 `vendor/6xyun/source/hardware/health/` 实现本地 Health HAL：复用 `libhealth_aidl_impl`，覆盖 `UpdateHealthInfo()` 报告 AC 在线、电池不存在、容量等级 `UNSUPPORTED`
+- [x] 6.2 在 `vendor/6xyun/product/orangepi_3b/ProductConfig.mk` 用本地实现替换 `android.hardware.health-service.example`，补服务 rc（`android.hardware.health-service.6xyun.rc`）、VINTF（`android.hardware.health-service.6xyun.xml`，`android.hardware.health` 版本 5），并在 `vendor/6xyun/product/orangepi_3b/sepolicy/file_contexts` 增加 `hal_health_default_exec` 标签
 - [x] 6.3 验证状态：`dumpsys battery` 显示 `AC powered: true`、`USB powered: false`、`present: false`、`level: 0`、容量等级为 `UNSUPPORTED`
 - [x] 6.4 验证无虚假读数：电压、电流、温度、健康度不出现编造值，`BatteryManager` 查询不返回错误容量
 - [x] 6.5 验证不会低电关机：长时间待机与多次重启后系统保持运行，`logcat` 无低电关机请求
@@ -66,7 +66,7 @@
 
 ## Workflow follow-up
 
-- GKI 模块的 KMI 符号与 `module_outs` 漏项用 `device/6xyun/common/tools/update_kmi_symbols.py` 从构建日志提取：脚本自动把缺失符号追加到 `gki/aarch64/symbols/6xyun`，并打印需要加入 `_ORANGEPI3B_MODULE_OUTS` 的模块路径。
+- GKI 模块的 KMI 符号与 `module_outs` 漏项用 `vendor/6xyun/product/common/tools/update_kmi_symbols.py` 从构建日志提取：脚本自动把缺失符号追加到 `gki/aarch64/symbols/6xyun`，并打印需要加入 `_ORANGEPI3B_MODULE_OUTS` 的模块路径。
 - 本变更通过后归档；`specs/kernel/power-key`、`specs/kernel/pmic`、`specs/device/power-hal`、`specs/device/power-supply`、`specs/device/led-indicator`、`specs/device/wired-ethernet` 成为对应能力基线。
 - 后续独立变更（按 2026-11-18 调整后的优先级）：
   - **P1 GPU 与显示**：Panfrost 内核驱动 + 用户态图形栈，HDMI 模式/EDID 与硬件渲染一并收口（原"显示体验"独立变更取消，直接并入本项）。

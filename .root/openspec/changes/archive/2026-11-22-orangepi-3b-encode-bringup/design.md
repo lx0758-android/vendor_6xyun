@@ -108,7 +108,7 @@ flowchart TB
 ```
 
 - 对 `external/v4l2_codec2` 的改动以补丁形式保存在
-  `vendor/6xyun/patches/aosp/external/v4l2_codec2/`，由 `apply-patches.sh`
+  `vendor/6xyun/source/patches/aosp/external/v4l2_codec2/`，由 `apply-patches.sh`
   幂等应用；上游目录不提交本地修改，便于 fetch/rebase；
 - 厂商服务 `android.hardware.media.c2-service-6xyun` 以 vendor 可执行文件安装，挂 `android.hardware.media.c2.IComponentStore/default`，注册 `c2.v4l2.avc.encoder` 与 `c2.v4l2.hevc.encoder`；
 - `media_codecs_c2.xml` 声明这两个组件，不声明未实现的格式；

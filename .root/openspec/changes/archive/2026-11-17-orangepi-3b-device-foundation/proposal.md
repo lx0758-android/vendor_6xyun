@@ -29,7 +29,7 @@ OrangePi-3B（RK3566）要跑 Android 17，先需要一个能通过编译、能�
 
 ## Impact
 
-- 设备配置目录：`device/6xyun/{AndroidProducts.mk,common/**,orangepi_3b/**}`（含新增 `orangepi_3b/` 目录）。
+- 设备配置目录：`vendor/6xyun/product/{AndroidProducts.mk,common/**,orangepi_3b/**}`（含新增 `orangepi_3b/` 目录）。
 - 构建输入：内核发布目录（`Image`、两个 dtb、`*.ko`、`modules.load`）与引导程序构建目录（`idbloader.img`、`u-boot.itb`）。
 - 构建产物：`parameter.txt`、`boot.img`、`vendor_boot.img`、`dtbo.img`、`metadata.img`、`cache.img`、`super.img`、`userdata.img`、空置的 `vbmeta` 分区镜像。
 - 不产生：独立 `recovery.img`、`vbmeta.img`。

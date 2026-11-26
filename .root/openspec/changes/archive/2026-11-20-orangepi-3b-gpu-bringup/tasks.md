@@ -11,12 +11,12 @@
 
 ## 2. GPU 用户态（出树构建 + 预编译交付）
 
-- [x] 2.1 在 `vendor/6xyun/hardware/gpu/mesa/` 建立出树构建工程：交叉文件、`build.sh`、版本与哈希记录；源码只读引用 `external/mesa3d` 与 `external/libdrm`，不修改、不复制
+- [x] 2.1 在 `vendor/6xyun/source/hardware/gpu/mesa/` 建立出树构建工程：交叉文件、`build.sh`、版本与哈希记录；源码只读引用 `external/mesa3d` 与 `external/libdrm`，不修改、不复制
 - [x] 2.2 工具链 spike：验证树内 AOSP clang（`clang-r*` + bionic NDK 库 + 树内 libc++）能完成 Meson 配置与编译；本机无 meson 时先安装，结论写入构建记录
 - [x] 2.3 用每个架构各自的交叉文件把 libdrm 构建到临时 sysroot，再按 `-Dplatforms=android -Dandroid-stub=true -Dgallium-drivers=panfrost -Dvulkan-drivers= -Dglx=disabled -Dgbm=disabled -Dopengl=false -Dgles1=enabled -Dgles2=enabled -Degl-lib-suffix=_mesa -Dgles-lib-suffix=_mesa` 构建 Mesa；arm64 与 arm 都要产出
 - [x] 2.4 确认每个架构的产物只有四个：`libEGL_mesa.so`、`libGLESv1_CM_mesa.so`、`libGLESv2_mesa.so`、`libgallium_dri.so`；Mesa 26.1 不再交付 `libglapi.so`，也不需要 `libGLES_mesa.so`；`readelf -d` 只允许依赖 bionic、libdrm 与自身
-- [x] 2.5 把 arm64 与 arm 产物放到 `vendor/6xyun/prebuilts/gpu/mesa/<arch>/`，记录 SHA256 与来源；用 `cc_prebuilt_library_shared` + `compile_multilib: "both"` 定义模块：前三个 `relative_install_path: "egl"`，`libgallium_dri` 装 `/vendor/lib64/` 与 `/vendor/lib/`，`strip: { none: true }`、`check_elf_files: false`
-- [x] 2.6 在 `device/6xyun/orangepi_3b/ProductConfig.mk` 增加预编译包与 `ro.hardware.egl=mesa`；为 `libgallium_dri.so` 补 `same_process_hal_file` 标签；确认 `/vendor/lib/egl` 与 `/vendor/lib64/egl` 均有对应库，且加载无 avc
+- [x] 2.5 把 arm64 与 arm 产物放到 `vendor/6xyun/source/prebuilts/gpu/mesa/<arch>/`，记录 SHA256 与来源；用 `cc_prebuilt_library_shared` + `compile_multilib: "both"` 定义模块：前三个 `relative_install_path: "egl"`，`libgallium_dri` 装 `/vendor/lib64/` 与 `/vendor/lib/`，`strip: { none: true }`、`check_elf_files: false`
+- [x] 2.6 在 `vendor/6xyun/product/orangepi_3b/ProductConfig.mk` 增加预编译包与 `ro.hardware.egl=mesa`；为 `libgallium_dri.so` 补 `same_process_hal_file` 标签；确认 `/vendor/lib/egl` 与 `/vendor/lib64/egl` 均有对应库，且加载无 avc
 - [x] 2.7 上机验证 GLES：确认 32 位与 64 位 zygote 都能启动，渲染器报告为 Panfrost，`dumpsys SurfaceFlinger` 显示 RenderEngine 使用 GPU；设备合成（HWC）与客户端合成分别记录，不把 HWC 合成误判为 GPU 合成
 - [x] 2.8 实测 GLES 3.1 后把 `ro.opengles.version` 从 196608 改为 196609，并补 `android.hardware.opengles.aep.xml`
 - [x] 2.9 验证缓冲互操作：确认 minigbm 选中 rockchip 后端，其线性 NV12/RGBA 缓冲能被 Panfrost 导入并渲染

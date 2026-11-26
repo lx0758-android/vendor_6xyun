@@ -6,7 +6,7 @@
 
 ### 改造前的配置（问题起点）
 
-`device/6xyun/orangepi_3b/etc/fstab.orangepi_3b:15`：
+`vendor/6xyun/product/orangepi_3b/etc/fstab.orangepi_3b:15`：
 
 ```
 /dev/block/by-name/userdata /data f2fs noatime,nosuid,nodev,discard,reserve_root=32768,
@@ -201,7 +201,7 @@ fstab 的取值最终被解析成 `contents:filenames:flags`（`system/extras/li
 
 目标是复现 AOSP 的完整加密形态，因此选 A。AOSP 的语义本来就是“元数据密钥丢失 = 该数据不可恢复”，产线通过整包刷写规避；开发板接受这一点，并在规格里要求**显式失败**而不是静默重建（静默重建等于无提示地抹掉用户数据）。
 
-如果将来要求“单擦 metadata 也能开机”，只能在 `vendor/6xyun/patches/` 里给 `fs_mgr`/`vold` 增加“密钥缺失即重建 + 明确确认”的逻辑，属于独立变更。
+如果将来要求“单擦 metadata 也能开机”，只能在 `vendor/6xyun/source/patches/` 里给 `fs_mgr`/`vold` 增加“密钥缺失即重建 + 明确确认”的逻辑，属于独立变更。
 
 ### D2：保留 `fileencryption=software`
 
@@ -265,6 +265,6 @@ flowchart LR
 
 ## Open Questions
 
-- 是否引入 `vendor/6xyun/patches/` 补丁，实现“元数据密钥缺失即重建 + 明确确认”，以换取单擦 metadata 也能开机？
+- 是否引入 `vendor/6xyun/source/patches/` 补丁，实现“元数据密钥缺失即重建 + 明确确认”，以换取单擦 metadata 也能开机？
 - f2fs 增强（`gc_merge`、`atgc`、`age_extent_cache`、压缩）是否作为后续独立变更引入？它们与加密正交，但不属于本变更的范围。
 - 是否引入 `inlinecrypt` + `wrappedkey` 以获得更好的性能与密钥绑定？需要先验证块设备能力。

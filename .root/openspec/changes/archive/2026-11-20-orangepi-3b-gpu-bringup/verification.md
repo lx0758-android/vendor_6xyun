@@ -1,6 +1,6 @@
 # 验收记录
 
-记录 `orangepi-3b-gpu-bringup` 的上机结果。本机路径、commit 与产物哈希按约定不写在这里，构建来源信息见 `vendor/6xyun/hardware/gpu/mesa/` 的 `build-info.txt` 与 `SHA256SUMS`。
+记录 `orangepi-3b-gpu-bringup` 的上机结果。本机路径、commit 与产物哈希按约定不写在这里，构建来源信息见 `vendor/6xyun/source/hardware/gpu/mesa/` 的 `build-info.txt` 与 `SHA256SUMS`。
 
 ## 环境
 

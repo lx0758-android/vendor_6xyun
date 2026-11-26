@@ -17,7 +17,7 @@ U-Boot 和 Kernel 也以软连接的形似连接到 u-boot 和 kernel-x.xx 目�
 - **禁止无端臆想**：可以联想，但必须有代码、日志、文档或构建规则作为证据支撑。
 - **不修改构建产物**：不要编辑 `out/` 目录下的任何内容。
 - **不触碰敏感资产**：不得提交或修改密钥、证书、vendor 私有二进制、生产环境 IP 和账号。
-- **不轻易改动上游**：**不得轻易改动 AOSP 上游代码，所有修改只能集中在 `device/6xyun/`、`vendor/6xyun/`，且子目录与文件结构需要遵循AOSP标准或行业标准。**补丁的处理标准请看 `vendor/6xyun/patches/README.md`。
+- **不轻易改动上游**：**不得轻易改动 AOSP 上游代码，所有修改只能集中在 `vendor/6xyun/product/`、`vendor/6xyun/source/`，且子目录与文件结构需要遵循AOSP标准或行业标准。**补丁的处理标准请看 `vendor/6xyun/source/patches/README.md`。
 - **不绑定具体硬件**: 实现过程中不能出现和产品具体绑定的硬参数、硬编码的常量，应该做到灵活适配，实在无法“自动获取”的信息，可以考虑通过产品配置注入。
 
 ## 3. 目录结构
@@ -26,11 +26,15 @@ U-Boot 和 Kernel 也以软连接的形似连接到 u-boot 和 kernel-x.xx 目�
 - `frameworks/native/`：Native 层 Framework，包括 SurfaceFlinger、InputFlinger、Binder 等。
 - `system/`：系统核心组件，如 init、vold、netd、hwservicemanager、libbase 等。
 - `hardware/interfaces/`：HIDL/AIDL 硬件接口，关注虚拟化、显示、输入、存储等 HAL。
-- `device/`：设备配置、BoardConfig、内核配置、分区布局、init rc 和 fstab。
-- `device/6xyun/`：设备配置目录、BoardConfig、内核配置、分区布局、init rc 和 fstab。
+- `device/`：AOSP 上游设备目录，本项目不改动；本地设备配置全部收敛到 `vendor/6xyun/`。
 - `vendor/`：厂商私有实现、HAL 二进制和 vendor 分区内容。
-- `vendor/6xyun/`：**设备厂商目录，适配设备的代码、库以及配套的配置文件等。**
-- `vendor/6xyun/patches/`：**设备厂商补丁目录，原则上不修改上游，如不可避免修改，通过补丁的方式管理。**
+- `vendor/6xyun/`：本项目的独立仓库根，统一存放产品树、厂商源码与仓库管理文件。
+  - `vendor/6xyun/product/`：**产品树**，包括 `AndroidProducts.mk`、公共构建片段和各单板配置（BoardConfig、内核/分区、init rc、fstab、overlay、release 等）。
+  - `vendor/6xyun/source/`：**厂商源码与产物**，包括 HAL、tee、预编译库、recovery UI 等适配代码。
+  - `vendor/6xyun/source/patches/`：**厂商补丁目录**，原则上不修改上游，如不可避免修改，通过补丁的方式管理。
+  - `vendor/6xyun/.root/`：仓库管理性文件（`AGENTS.md`、`.agents/`、`openspec/`）。
+  - `vendor/6xyun/.hook/`：`repo post-sync` 钩子实现（`links.py`、`patches.py`）。
+  - `vendor/6xyun/post-sync.py`、`vendor/6xyun/vendorsetup.sh`：钩子入口与环境初始化脚本。
 - `external/`：第三方开源库。
 - `prebuilts/`：预编译工具链和二进制，不要手动修改。
 - `build/`：Soong/Make 构建系统配置。
