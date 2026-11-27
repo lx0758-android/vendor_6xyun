@@ -118,12 +118,26 @@ BOARD_PREBUILT_DTBOIMAGE = $(PRODUCT_OUT)/$(BOARD_DTBO_UNSIGNED)
 # 内核命令行与引导配置
 # ---------------------------------------------------------------------------
 # 内核命令行不携带 androidboot.*，这类参数统一通过引导配置传入。
+#
+# 早期启动控制台（drm_log）：
+#   register_console() 只有在 console= 中没有指定任何控制台时才会“默认启用”新控制台；
+#   本板已有 console=ttyS2（以及 GKI 预置的 console=ttynull），preferred_console 已确定，
+#   drm_log 若不显式出现在 console= 里就只会注册失败/被跳过，屏幕不会有任何日志。
+#   把 console=drm_log 放在 ttyS2 之前：既能让它被启用，又能让 ttyS2 保持为最后一个
+#   console=，从而 /dev/console 仍绑到串口（drm_log 不是 tty 设备）。
+#   显示栈（rockchipdrm/VOP2/DSI/Panel/DSI-PHY/I2C）全部内建在 GKI vmlinux 里，
+#   rockchipdrm 在 ~1s 完成 probe 并通过 drm_log 接管屏幕，不依赖 U-Boot 的
+#   simple-framebuffer 交接（那条路径会让 DRM 接管 bootloader 配置过的 VOP/DSI，
+#   出现 POST_BUF_EMPTY 与 IOMMU 冲突）。
+#   log_buf_len=4M：默认 log buffer 抓不到早期启动日志，放大到 4 MiB 便于 dmesg 回看。
 BOARD_KERNEL_CMDLINE += \
     init=/init \
     printk.devkmsg=on \
+    console=drm_log \
     console=ttyS2,1500000n8 \
     firmware_class.path=/vendor/firmware \
     loglevel=7 \
+    log_buf_len=4M \
     earlycon
 
 BOARD_BOOTCONFIG += \

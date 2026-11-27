@@ -1,0 +1,83 @@
+From: 6xyun <dev@6xyun.local>
+Subject: [PATCH] drm/panel: rpi-touchscreen: register panel before creating the DSI device
+
+mipi_dsi_device_register_full() 会同步 probe 新建的 DSI client，而
+dw_mipi_dsi_host_attach() 通过 devm_drm_of_get_bridge() 在 DRM panel 注册表里
+查找这块面板来建立 panel bridge。当前驱动把 drm_panel_add() 放在
+mipi_dsi_device_register_full() 之后，第一次 probe 因此必然返回 -EPROBE_DEFER：
+
+  rpi-ts-dsi fe070000.dsi.0: failed to attach dsi to host: -517
+
+-EPROBE_DEFER 的设备要等到 initcall 全部结束（deferred_probe_initcall 是
+late_initcall）才重试，本机实测会白白等 0.3s 才把 rockchipdrm 绑定起来。
+
+把 drm_panel_add() 提到 DSI 设备创建之前，第一次 attach 就能成功。由于 attach
+会在 DSI client 的 probe 内同步触发 component bind，并在其中注册 drm_log
+console，随后 printk 的 nbcon 线程可能立刻做首次 modeset 并回调面板的
+prepare/enable，所以这里同时让 DSI client 在 attach 之前把 mipi_dsi_device
+回填给面板驱动，避免面板回调拿到空的 ts->dsi。
+
+---
+
+diff --git a/drivers/gpu/drm/panel/panel-raspberrypi-touchscreen.c b/drivers/gpu/drm/panel/panel-raspberrypi-touchscreen.c
+index a60751193370..95830369f304 100644
+--- a/drivers/gpu/drm/panel/panel-raspberrypi-touchscreen.c
++++ b/drivers/gpu/drm/panel/panel-raspberrypi-touchscreen.c
+@@ -488,18 +488,24 @@ static int rpi_touchscreen_probe(struct i2c_client *i2c)
+ 
+ 	of_node_put(endpoint);
+ 
++	/*
++	 * Register the panel before the DSI device: mipi_dsi_device_register_full()
++	 * probes the DSI client synchronously, and dw_mipi_dsi_host_attach() builds
++	 * the panel bridge by looking the panel up in the DRM panel registry.  If
++	 * the panel is not registered yet, the attach fails with -EPROBE_DEFER,
++	 * which is only retried at the end of the initcalls (late_initcall), and
++	 * delays display bring-up by several hundred milliseconds.
++	 */
++	drm_panel_add(&ts->base);
++
+ 	ts->dsi = mipi_dsi_device_register_full(host, &info);
+ 	if (IS_ERR(ts->dsi)) {
+ 		dev_err(dev, "DSI device registration failed: %ld\n",
+ 			PTR_ERR(ts->dsi));
++		drm_panel_remove(&ts->base);
+ 		return PTR_ERR(ts->dsi);
+ 	}
+ 
+-	/* This appears last, as it's what will unblock the DSI host
+-	 * driver's component bind function.
+-	 */
+-	drm_panel_add(&ts->base);
+-
+ 	return 0;
+ 
+ error:
+@@ -520,6 +526,8 @@ static void rpi_touchscreen_remove(struct i2c_client *i2c)
+ 
+ static int rpi_touchscreen_dsi_probe(struct mipi_dsi_device *dsi)
+ {
++	struct device_node *panel_node;
++	struct drm_panel *panel;
+ 	int ret;
+ 
+ 	dsi->mode_flags = (MIPI_DSI_MODE_VIDEO |
+@@ -528,6 +536,18 @@ static int rpi_touchscreen_dsi_probe(struct mipi_dsi_device *dsi)
+ 	dsi->format = MIPI_DSI_FMT_RGB888;
+ 	dsi->lanes = 1;
+ 
++	/*
++	 * The panel is registered before the DSI device is created, so it can be
++	 * resolved here.  Store it before attaching: mipi_dsi_attach() triggers
++	 * the DSI host component bind, which may light up the display right away,
++	 * and the panel callbacks need a valid DSI device.
++	 */
++	panel_node = of_graph_get_port_parent(dsi->dev.of_node);
++	panel = panel_node ? of_drm_find_panel(panel_node) : NULL;
++	of_node_put(panel_node);
++	if (!IS_ERR_OR_NULL(panel))
++		panel_to_ts(panel)->dsi = dsi;
++
+ 	ret = mipi_dsi_attach(dsi);
+ 
+ 	if (ret)
