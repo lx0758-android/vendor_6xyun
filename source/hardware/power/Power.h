@@ -46,12 +46,16 @@ class Power : public BnPower {
   private:
     void ApplyCpuLimitsLocked();
     void ApplyCpuBoostLocked(uint32_t util);
+    void UpdateGestureLocked();
     int64_t ResolveCpuMaxFreq(double ratio) const;
 
     std::mutex mMutex;
     bool mLowPower = false;
     bool mSustainedPerformance = false;
     bool mFixedPerformance = false;
+    bool mDoubleTapWake = false;
+    bool mInteractive = true;
+    bool mGestureWakeApplied = false;
     int64_t mCpuMaxFreq = 0;
     int64_t mLowPowerMaxFreq = 0;
     int64_t mSustainedMaxFreq = 0;

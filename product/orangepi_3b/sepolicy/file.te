@@ -4,5 +4,8 @@ type vendor_firmware_file, vendor_file_type, file_type;
 # eMMC 控制器 sysfs 节点
 type sysfs_mmc, sysfs_type, fs_type;
 
+# FT5426 触摸驱动导出的 sysfs 节点（gesture_wake 等）
+type sysfs_touch_gesture, sysfs_type, fs_type;
+
 # 校验分区（本阶段空置，类型先就位）
 type vbmeta_block_device, dev_type;

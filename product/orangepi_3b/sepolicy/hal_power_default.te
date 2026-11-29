@@ -17,3 +17,8 @@ allow hal_power_default appdomain:process setsched;
 # 由 plat 策略标为 sysfs_devices_system_cpu；AOSP 没有给 power HAL 开写权限。
 allow hal_power_default sysfs_devices_system_cpu:dir r_dir_perms;
 allow hal_power_default sysfs_devices_system_cpu:file rw_file_perms;
+
+# 双击唤醒：Power HAL 依据 Settings.Secure.DOUBLE_TAP_TO_WAKE 与交互态写
+# FT5426 的 gesture_wake 节点。节点路径的类型由 genfs_contexts 指定。
+allow hal_power_default sysfs_touch_gesture:dir r_dir_perms;
+allow hal_power_default sysfs_touch_gesture:file rw_file_perms;

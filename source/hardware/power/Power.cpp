@@ -27,6 +27,11 @@ namespace aidl::android::hardware::power::impl::_6xyun {
 namespace {
 
 constexpr const char* kCpuPolicy = "/sys/devices/system/cpu/cpufreq/policy0";
+// 双击唤醒手势节点，由触摸驱动在 i2c client 上导出；HAL 只负责按
+// "用户已开启 + 屏幕熄灭" 计算使能值。屏幕是否熄灭由 Mode::INTERACTIVE
+// 提供，框架在每次交互态变化时都会下发。
+constexpr const char* kGestureWakeNode =
+        "/sys/devices/platform/fe5a0000.i2c/i2c-1/1-0038/gesture_wake";
 // 上限用"比例"表达，而不是写死某个 SoC 的 kHz：
 // 内核只导出能力（OPP 表 / cpuinfo_max_freq），"低功耗上限"和"持续性能上限"
 // 本身是产品策略，内核没有对应节点。这里在运行时按比例从
@@ -89,6 +94,24 @@ Power::Power() {
 
     std::lock_guard<std::mutex> lock(mMutex);
     ApplyCpuLimitsLocked();
+    UpdateGestureLocked();
+}
+
+// 手势节点只在 "用户开启双击唤醒" 且 "屏幕熄灭" 时为 1；亮屏或关闭设置
+// 立即归零，避免手势模式拦截正常触摸。每次调用都重写节点：驱动在
+// resume 或重新绑定后会把节点复位为 0，缓存值不能作为"已生效"的依据。
+// 写失败（模块未加载/权限不足）只记录原因，下一次模式切换会重新尝试。
+void Power::UpdateGestureLocked() {
+    const bool enable = mDoubleTapWake && !mInteractive;
+    if (!WriteFile(kGestureWakeNode, enable ? "1" : "0")) {
+        LOG(WARNING) << "failed to set double tap wake to " << enable << " (" << kGestureWakeNode
+                     << ")";
+        return;
+    }
+    if (enable != mGestureWakeApplied) {
+        mGestureWakeApplied = enable;
+        LOG(INFO) << "double tap wake " << (enable ? "enabled" : "disabled");
+    }
 }
 
 // 把策略比例换算成当前 OPP 表里真实存在的频率：向下取档，保证设置的上限
@@ -154,8 +177,15 @@ ndk::ScopedAStatus Power::setMode(Mode type, bool enabled) {
         case Mode::FIXED_PERFORMANCE:
             mFixedPerformance = enabled;
             break;
+        case Mode::DOUBLE_TAP_TO_WAKE:
+            mDoubleTapWake = enabled;
+            UpdateGestureLocked();
+            return ndk::ScopedAStatus::ok();
         case Mode::INTERACTIVE:
-            // 交互态本身不改变持久配置，交互压力由 setBoost 承担。
+            // 交互态本身不改变持久配置，交互压力由 setBoost 承担；
+            // 但双击唤醒只在熄屏时生效，需要跟着交互态切换手势节点。
+            mInteractive = enabled;
+            UpdateGestureLocked();
             return ndk::ScopedAStatus::ok();
         default:
             LOG(VERBOSE) << "unsupported mode " << static_cast<int32_t>(type);
@@ -174,6 +204,7 @@ ndk::ScopedAStatus Power::isModeSupported(Mode type, bool* _aidl_return) {
         case Mode::SUSTAINED_PERFORMANCE:
         case Mode::FIXED_PERFORMANCE:
         case Mode::INTERACTIVE:
+        case Mode::DOUBLE_TAP_TO_WAKE:
             *_aidl_return = true;
             break;
         default:
@@ -300,7 +331,8 @@ ndk::ScopedAStatus Power::getSupportInfo(SupportInfo* _aidl_return) {
     SupportInfo info{};
     info.usesSessions = true;
     info.modes = BitMask<Mode>({Mode::LOW_POWER, Mode::SUSTAINED_PERFORMANCE,
-                                Mode::FIXED_PERFORMANCE, Mode::INTERACTIVE});
+                                Mode::FIXED_PERFORMANCE, Mode::INTERACTIVE,
+                                Mode::DOUBLE_TAP_TO_WAKE});
     info.boosts = BitMask<Boost>({Boost::INTERACTION, Boost::DISPLAY_UPDATE_IMMINENT});
     info.sessionHints =
             BitMask<SessionHint>({SessionHint::CPU_LOAD_UP, SessionHint::CPU_LOAD_DOWN,

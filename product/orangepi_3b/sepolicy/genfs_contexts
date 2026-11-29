@@ -4,3 +4,7 @@ genfscon sysfs /devices/platform/fe310000\.mmc u:object_r:sysfs_mmc:s0
 # /sys/class/leds 打了 sysfs_leds，symlink 解析到真实路径后仍是 sysfs，
 # 会导致 hal_light_default 的 trigger/brightness 写被拒。
 genfscon sysfs /devices/platform/leds u:object_r:sysfs_leds:s0
+
+# FT5426 挂在 i2c1（fe5a0000.i2c）上，触摸驱动在 i2c client（1-0038）下导出
+# gesture_wake 等属性；Power HAL 需要按双击唤醒设置与屏幕状态写该节点。
+genfscon sysfs /devices/platform/fe5a0000\.i2c/i2c-1/1-0038 u:object_r:sysfs_touch_gesture:s0

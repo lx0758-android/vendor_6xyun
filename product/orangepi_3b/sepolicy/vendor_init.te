@@ -1,3 +1,8 @@
 # 厂商初始化进程加载内核模块
 allow vendor_init vendor_file:system module_load;
 allow vendor_init self:capability sys_module;
+
+# on boot 阶段把 FT5426 的 gesture_wake 节点交给 system 组（Power HAL 以
+# system 运行）。chown/chmod 需要 open+read+setattr，AOSP 对 vendor_init
+# 只给了 sysfs_type 的 rw_file_perms，setattr 需要单独放行。
+allow vendor_init sysfs_touch_gesture:file setattr;

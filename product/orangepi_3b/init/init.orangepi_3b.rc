@@ -51,3 +51,8 @@ on boot
     mkdir /data/vendor/wifi/wpa/sockets 0770 wifi wifi
     mkdir /data/vendor/wifi/hostapd 0770 wifi wifi
     mkdir /data/vendor/wifi/hostapd/sockets 0770 wifi wifi
+
+    # Power HAL 需要写 FT5426 的 gesture_wake 节点（HAL 以 system 身份运行）。
+    # 节点由触摸驱动的 dev_groups 在 probe 时创建，on boot 阶段已经存在。
+    chown system system /sys/devices/platform/fe5a0000.i2c/i2c-1/1-0038/gesture_wake
+    chmod 0660 /sys/devices/platform/fe5a0000.i2c/i2c-1/1-0038/gesture_wake

@@ -27,4 +27,13 @@
         逐级收敛后台活动；本机无电池，充电状态不会阻止进入 idle。
     -->
     <bool name="config_enableAutoPowerModes">true</bool>
+
+    <!--
+        双击唤醒：声明框架支持后，设置 → 显示里出现"点按唤醒"开关。
+        本机默认不自动挂起（见上方 config_useAutoSuspend），熄屏后触摸轮询
+        仍在运行；Power HAL 依据 Settings.Secure.DOUBLE_TAP_TO_WAKE 与
+        交互态切换触摸控制器的手势监听，双击时由触摸驱动上报 KEY_WAKEUP。
+        默认值仍为关闭，由用户主动开启。
+    -->
+    <bool name="config_supportDoubleTapWake">true</bool>
 </resources>
