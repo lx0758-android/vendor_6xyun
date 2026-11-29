@@ -1,0 +1,24 @@
+# 板载音频路由初始化工具的厂商策略
+#
+# 该工具以独立域运行，只允许打开 /dev/snd 下的控制设备并读取自己的配置：
+# 不需要访问 PCM 设备，也不需要任何 capability。AOSP 不给该域任何默认
+# 权限，因此这里按最小集合显式放行。
+
+type audio_route, domain;
+type audio_route_exec, exec_type, vendor_file_type, file_type;
+
+init_daemon_domain(audio_route)
+
+# /dev/snd 目录与其下的 controlC* 节点（AOSP 将节点标为 audio_device，
+# /dev/snd 目录本身同样位于 audio_device 标签下）。
+allow audio_route audio_device:dir search;
+allow audio_route audio_device:chr_file rw_file_perms;
+
+# 读取 /vendor/etc/audio/audio_route.conf（/vendor/etc 归为 vendor_configs_file）。
+allow audio_route vendor_configs_file:dir r_dir_perms;
+allow audio_route vendor_configs_file:file r_file_perms;
+
+# 日志写到 logd。工具是 oneshot 服务，init 会丢弃它的 stdio，因此错误必须
+# 通过 logcat 可见；该域不是 HAL server，未继承 logd 相关权限，需要显式放行。
+allow audio_route logd:unix_stream_socket connectto;
+allow audio_route logd_socket:sock_file write;

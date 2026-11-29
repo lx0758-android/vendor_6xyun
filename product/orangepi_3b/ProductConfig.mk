@@ -222,7 +222,8 @@ PRODUCT_COPY_FILES += \
 # 音频栈：AIDL 服务 + 新版策略配置（无声卡驱动，仅占位）
 # ---------------------------------------------------------------------------
 PRODUCT_PACKAGES += \
-    com.android.hardware.audio
+    com.android.hardware.audio \
+    audio-route-setup
 
 # 编解码器只注册 AIDL 服务，默认发现方式会导致编码器列表为空
 PRODUCT_VENDOR_PROPERTIES += media.c2.hal.selection=aidl
@@ -244,6 +245,7 @@ PRODUCT_VENDOR_PROPERTIES += debug.stagefright.c2inputsurface=-1
 
 PRODUCT_COPY_FILES += \
     vendor/6xyun/product/orangepi_3b/etc/audio_policy_configuration.xml:$(TARGET_COPY_OUT_VENDOR)/etc/audio_policy_configuration.xml \
+    vendor/6xyun/product/orangepi_3b/etc/audio/audio_route.conf:$(TARGET_COPY_OUT_VENDOR)/etc/audio/audio_route.conf \
     hardware/interfaces/audio/aidl/default/audio_effects_config.xml:$(TARGET_COPY_OUT_VENDOR)/etc/audio_effects_config.xml \
     frameworks/av/services/audiopolicy/config/bluetooth_audio_policy_configuration_7_0.xml:$(TARGET_COPY_OUT_VENDOR)/etc/bluetooth_audio_policy_configuration_7_0.xml \
     frameworks/av/services/audiopolicy/config/r_submix_audio_policy_configuration.xml:$(TARGET_COPY_OUT_VENDOR)/etc/r_submix_audio_policy_configuration.xml \

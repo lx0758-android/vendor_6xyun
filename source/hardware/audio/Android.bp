@@ -1,0 +1,25 @@
+// OrangePi-3B (RK3566) 板级音频路由初始化工具
+//
+// 在音频模块加载完成后按产品配置设置一次混音器路由。工具本身与板卡无关，
+// 控件名和取值全部来自 /vendor/etc/audio/audio_route.conf。
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_binary {
+    name: "audio-route-setup",
+    vendor: true,
+    srcs: ["AudioRoute.cpp"],
+    init_rc: ["audio-route-setup.rc"],
+    shared_libs: [
+        "libbase",
+        "liblog",
+        "libtinyalsa",
+    ],
+    cflags: [
+        "-Wall",
+        "-Werror",
+        "-Wextra",
+    ],
+}

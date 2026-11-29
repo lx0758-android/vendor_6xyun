@@ -1,2 +1,15 @@
 <manifest version="1.0" type="device" target-level="202504">
+    <!--
+        USB 音频模块。
+
+        AOSP 的音频 APEX 自带清单只声明了 default/r_submix/bluetooth 模块，
+        USB 模块条目在 APEX 内被注释掉且 APEX 内容不可修改；这里以厂商清单
+        片段补齐，使 USB DAC / 耳机插入后能被音频策略发现并路由。策略侧的
+        usb 模块已由 frameworks/av 的 usb_audio_policy_configuration.xml 提供。
+    -->
+    <hal format="aidl">
+        <name>android.hardware.audio.core</name>
+        <version>4</version>
+        <fqname>IModule/usb</fqname>
+    </hal>
 </manifest>

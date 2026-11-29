@@ -11,6 +11,9 @@
 # 厂商固件
 /(vendor|system/vendor)/firmware(/.*)? u:object_r:vendor_firmware_file:s0
 
+# 板载音频路由初始化工具（init 在 on boot 阶段一次性启动）
+/(vendor|system/vendor)/bin/audio-route-setup u:object_r:audio_route_exec:s0
+
 # 服务可执行文件（系统策略给出的是通用路径，变体需要单独标注）
 /(vendor|system/vendor)/bin/hw/android\.hardware\.security\.keymint-service\.nonsecure u:object_r:hal_keymint_default_exec:s0
 /(vendor|system/vendor)/bin/hw/android\.hardware\.graphics\.allocator-service\.minigbm u:object_r:hal_graphics_allocator_default_exec:s0

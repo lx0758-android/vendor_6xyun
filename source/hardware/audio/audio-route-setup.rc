@@ -1,0 +1,15 @@
+# 板载音频路由初始化
+#
+# 一次性任务：在 post-fs-data 阶段由 init.orangepi_3b.rc 显式启动。此时音频
+# 模块已加载、声卡节点已创建，而音频 HAL 与上层服务尚未启动。失败只记录日志，
+# 不阻塞开机，也不重启服务；路由未设置时表现为输出停留在编解码器默认通路。
+#
+# 注意：Android init 的 rc 文件只支持 '#' 注释，C/C++ 风格的 '//' 会被判定为
+# 非法 section 并在开机日志里报 "Invalid section keyword found"。
+
+service vendor.audio-route-setup /vendor/bin/audio-route-setup /vendor/etc/audio/audio_route.conf
+    class core
+    user audioserver
+    group audio system
+    oneshot
+    disabled

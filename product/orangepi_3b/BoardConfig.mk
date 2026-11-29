@@ -71,6 +71,29 @@ KERNEL_MODULES_DIR := $(KERNEL_DIR)
 # 因此从模块清单与加载清单中一并剔除（load 条目带路径前缀，按整行匹配）。
 KERNEL_MODULES_KOS := $(strip $(shell printf '%s\n' $(wildcard $(KERNEL_MODULES_DIR)/*.ko) | grep -vE 'test|kunit'))
 KERNEL_MODULES_LOAD := $(strip $(shell grep -vE 'test|kunit' $(firstword $(wildcard $(KERNEL_MODULES_DIR)/modules.load) /dev/null)))
+
+# 音频模块加载顺序
+#
+# 板载模拟声卡由 rk817 编解码器与 simple-card machine driver 组成。编解码器需要
+# 先于 machine driver 注册，否则 simple-card 首次 probe 只能返回 -EPROBE_DEFER，
+# 声卡注册被推迟到不确定的时刻，并让开机初期的音频请求落空。
+#
+# 注意：HDMI 声卡由设备树中的 hdmi-sound 节点使用同一个 simple-card machine
+# driver 注册，两个声卡的编号因此在同一驱动内按设备树节点顺序分配，不由模块
+# 加载顺序决定。产品音频策略中为两个输出显式声明了声卡地址，运行时必须用
+# /proc/asound/cards 核对（见 openspec 变更 orangepi-3b-audio-bringup 的验证任务）。
+#
+# modules.load 的默认顺序表达的是模块依赖，不表达上述业务约束，因此这里把
+# 音频模块从默认列表中摘出后按“编解码器 → 工具 → machine driver”的顺序追加。
+# 只有实际存在的模块才会进入列表，未构建对应模块时不会产生无效的加载项。
+AUDIO_MODULES_ORDER := \
+    kernel/sound/soc/codecs/snd-soc-rk817.ko \
+    kernel/sound/soc/generic/snd-soc-simple-card-utils.ko \
+    kernel/sound/soc/generic/snd-soc-simple-card.ko
+_AUDIO_MODULES := $(foreach m,$(AUDIO_MODULES_ORDER),\
+    $(if $(wildcard $(KERNEL_MODULES_DIR)/$(notdir $(m))),$(m)))
+KERNEL_MODULES_LOAD := \
+    $(filter-out $(_AUDIO_MODULES),$(KERNEL_MODULES_LOAD)) $(_AUDIO_MODULES)
 BOARD_VENDOR_RAMDISK_KERNEL_MODULES := $(KERNEL_MODULES_KOS)
 BOARD_VENDOR_RAMDISK_KERNEL_MODULES_LOAD := $(KERNEL_MODULES_LOAD)
 # 不得对厂商 ramdisk 中的模块做裁剪：裁剪会破坏模块签名，

@@ -18,7 +18,13 @@
     <!-- version section contains a “version” tag in the form “major.minor” e.g version=”1.0” -->
 
     <!-- Global configuration Decalaration -->
-    <globalConfiguration speaker_drc_enabled="true"/>
+    <!--
+        本板只有 3.5mm 耳机输出，没有扬声器。模拟输出在策略里以 SPEAKER 设备
+        呈现（保持默认输出与音量曲线简单），但扬声器 DRC 是为小喇叭的低频保护
+        与动态压缩设计的，作用在耳机上会明显削弱低频。因此关闭 speaker DRC，
+        由耳机自身的频响与软件音量决定听感。
+    -->
+    <globalConfiguration speaker_drc_enabled="false"/>
 
 
     <!-- Modules section:
@@ -48,7 +54,6 @@
             <attachedDevices>
                 <item>Speaker</item>
                 <item>Built-In Mic</item>
-                <item>Echo Reference</item>
             </attachedDevices>
             <defaultOutputDevice>Speaker</defaultOutputDevice>
             <mixPorts>
@@ -61,17 +66,27 @@
                              samplingRates="8000 11025 12000 16000 22050 24000 32000 44100 48000"
                              channelMasks="AUDIO_CHANNEL_IN_MONO"/>
                 </mixPort>
-                <mixPort name="echo reference" role="sink">
-                    <profile name="echo_reference" format="AUDIO_FORMAT_PCM_32_BIT"
-                             samplingRates="48000"
-                             channelMasks="AUDIO_CHANNEL_IN_STEREO"/>
-                </mixPort>
             </mixPorts>
             <devicePorts>
                 <!-- Output devices declaration, i.e. Sink DEVICE PORT -->
-                <devicePort tagName="Speaker" role="sink" type="AUDIO_DEVICE_OUT_SPEAKER" address="">
+                <devicePort tagName="Speaker" role="sink" type="AUDIO_DEVICE_OUT_SPEAKER"
+                            address="CARD_1_DEV_0">
                     <profile name="" format="AUDIO_FORMAT_PCM_16_BIT"
                              samplingRates="48000" channelMasks="AUDIO_CHANNEL_OUT_STEREO"/>
+                </devicePort>
+                <!--
+                    HDMI 输出。两个声卡共用 simple-card machine driver，声卡编号按
+                    设备树节点顺序分配：hdmi-sound 位于平台基础设备树中，先于板级
+                    dtsi 里的 sound 节点，因此 HDMI 取 card0、模拟取 card1。
+                    该顺序必须在运行时用 /proc/asound/cards 核对；若不一致，按实际
+                    列表调整这里与 Speaker 的 address，不要靠听感判断。
+                    未连接显示器时该端口不可用，但不影响默认输出。
+                -->
+                <devicePort tagName="HDMI Out" role="sink" type="AUDIO_DEVICE_OUT_HDMI"
+                            address="CARD_0_DEV_0">
+                    <profile name="" format="AUDIO_FORMAT_PCM_16_BIT"
+                             samplingRates="32000 44100 48000 88200 96000 192000"
+                             channelMasks="AUDIO_CHANNEL_OUT_STEREO"/>
                 </devicePort>
                 <devicePort tagName="Wired Headset" type="AUDIO_DEVICE_OUT_WIRED_HEADSET" role="sink">
                 </devicePort>
@@ -82,21 +97,19 @@
                 <devicePort tagName="BT SCO Headset" type="AUDIO_DEVICE_OUT_BLUETOOTH_SCO_HEADSET" role="sink">
                 </devicePort>
 
-                <devicePort tagName="Built-In Mic" type="AUDIO_DEVICE_IN_BUILTIN_MIC" role="source">
+                <devicePort tagName="Built-In Mic" type="AUDIO_DEVICE_IN_BUILTIN_MIC" role="source"
+                            address="CARD_1_DEV_0">
                 </devicePort>
                 <devicePort tagName="Wired Headset Mic" type="AUDIO_DEVICE_IN_WIRED_HEADSET" role="source">
                 </devicePort>
                 <devicePort tagName="BT SCO Headset Mic" type="AUDIO_DEVICE_IN_BLUETOOTH_SCO_HEADSET" role="source">
                 </devicePort>
-                <devicePort tagName="Echo Reference" type="AUDIO_DEVICE_IN_ECHO_REFERENCE" role="source">
-                    <profile name="echo_reference" format="AUDIO_FORMAT_PCM_32_BIT"
-                             samplingRates="48000"
-                             channelMasks="AUDIO_CHANNEL_IN_STEREO"/>
-                </devicePort>
             </devicePorts>
             <!-- route declaration, i.e. list all available sources for a given sink -->
             <routes>
                 <route type="mix" sink="Speaker"
+                       sources="primary output"/>
+                <route type="mix" sink="HDMI Out"
                        sources="primary output"/>
                 <route type="mix" sink="Wired Headset"
                        sources="primary output"/>
@@ -108,8 +121,6 @@
                        sources="primary output"/>
                 <route type="mix" sink="primary input"
                        sources="Built-In Mic,Wired Headset Mic,BT SCO Headset Mic"/>
-                <route type="mix" sink="echo reference"
-                       sources="Echo Reference"/>
             </routes>
 
         </module>

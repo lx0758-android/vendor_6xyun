@@ -56,3 +56,11 @@ on boot
     # 节点由触摸驱动的 dev_groups 在 probe 时创建，on boot 阶段已经存在。
     chown system system /sys/devices/platform/fe5a0000.i2c/i2c-1/1-0038/gesture_wake
     chmod 0660 /sys/devices/platform/fe5a0000.i2c/i2c-1/1-0038/gesture_wake
+
+# 板载模拟输出默认路由
+#
+# 音频模块在 late-fs 阶段加载，post-fs-data 时声卡节点已经存在，而 HAL 与
+# 上层音频服务要到 boot 阶段才启动，因此在这里设置一次默认通路，避免开机
+# 首个音频请求落在未配置的通路上。服务是一次性任务，失败只留下日志。
+on post-fs-data
+    exec_start vendor.audio-route-setup
