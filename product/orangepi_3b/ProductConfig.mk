@@ -277,6 +277,40 @@ PRODUCT_COPY_FILES += \
 PRODUCT_COPY_FILES += \
     frameworks/native/data/etc/android.hardware.ethernet.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.ethernet.xml
 
+# ---------------------------------------------------------------------------
+# WiFi（模拟射频，无真实空口）
+#
+# 板载 WiFi 模组的驱动尚未适配（当前没有可用的无线接口）：本阶段内核用
+# mac80211_hwsim 提供虚拟射频，vendor HAL 用 goldfish 的 libwifi-hal-emu
+# （由 BoardConfig.mk 的 BOARD_WLAN_DEVICE 选中），
+# 服务以 vendor APEX 形式打包，VINTF 片段与执行文件标签随 APEX 自带。
+# 能力边界：只能扫描/关联同一虚拟射频集合内的模拟接入点，不能连接真实 AP。
+#
+# 特性声明是必需的，不只是"说明能力"：SystemServer 只在 FEATURE_WIFI 存在时
+# 启动 WifiService（services/java/com/android/server/SystemServer.java:2254），
+# 缺失时 Context.WIFI_SERVICE 为 null，Settings 的
+# WifiVerboseLoggingPreferenceController.updateState() 会直接空引用崩溃。
+# ---------------------------------------------------------------------------
+PRODUCT_SOONG_NAMESPACES += device/generic/goldfish   # libwifi-hal-emu / lib_driver_cmd_simulated
+
+PRODUCT_PACKAGES += \
+    com.android.hardware.wifi \
+    wpa_supplicant \
+    hostapd \
+    mac80211_create_radios
+
+# wifi.interface 必须与运行期实际注册的接口名一致：hwsim 默认第一个射频为 wlan0。
+# 不声明 wifi.direct.interface —— 本阶段不提供 P2P，也不声明对应特性。
+PRODUCT_VENDOR_PROPERTIES += \
+    wifi.interface=wlan0
+
+PRODUCT_COPY_FILES += \
+    frameworks/native/data/etc/android.hardware.wifi.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.wifi.xml
+
+# wpa_supplicant 全局配置（emulator 同款三项：关闭扫描 offload、wowlan 触发、ap_scan）。
+PRODUCT_COPY_FILES += \
+    device/generic/goldfish/wifi/wpa_supplicant.conf:$(TARGET_COPY_OUT_VENDOR)/etc/wifi/wpa_supplicant.conf
+
 # Launcher3 的 OseWidgetManager 在 OSE 信息更新时直接使用 AppWidgetManager；
 # 未声明 android.software.app_widgets 时，SystemServiceRegistry 对
 # APPWIDGET_SERVICE 返回 null，Launcher 会反复 NullPointerException 崩溃。

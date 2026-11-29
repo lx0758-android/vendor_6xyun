@@ -1,0 +1,16 @@
+# WiFi HAL 运行所需的最小策略。
+#
+# 该服务由 com.android.hardware.wifi APEX 提供，执行文件标签沿用全局
+# hal_wifi_default_exec（system/sepolicy/vendor/file_contexts），这里只补访问规则。
+
+# vendor HAL 通过 NETLINK_ROUTE 做 nl80211 通信（device/generic/goldfish/wifi/wifi_hal/netlink.cpp）。
+allow hal_wifi_default hal_wifi_default:netlink_route_socket {
+    create bind write read nlmsg_read nlmsg_readpriv };
+
+# 服务 rc 声明了 SYS_MODULE 能力（android.hardware.wifi-service.rc），
+# 用于驱动的模块级操作。
+allow hal_wifi_default self:capability { sys_module };
+
+# WiFiChip 启动时把固件/驱动版本写入 vendor.wlan.* 属性
+# （hardware/interfaces/wifi/aidl/default/wifi_chip.cpp）。
+set_prop(hal_wifi_default, vendor_wlan_versions_prop);

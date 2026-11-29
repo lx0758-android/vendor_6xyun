@@ -1,0 +1,3 @@
+# WiFi HAL 在上报芯片调试信息时写入的版本属性类型。
+# 对应 property_contexts 中的 vendor.wlan.firmware.version / vendor.wlan.driver.version。
+vendor_restricted_prop(vendor_wlan_versions_prop)

@@ -41,3 +41,13 @@ on boot
     chown system system /sys/class/leds/android-status/brightness
     chmod 0660 /sys/class/leds/android-status/trigger
     chmod 0660 /sys/class/leds/android-status/brightness
+
+    # WiFi（模拟射频）
+    # wpa_supplicant 的 AIDL 服务 rc 使用 -O/data/vendor/wifi/wpa/sockets，
+    # hostapd 使用 /data/vendor/wifi/hostapd/sockets；目录缺失时服务无法建立控制
+    # 套接字。写法与 emulator/cuttlefish 的厂商 rc 一致。
+    mkdir /data/vendor/wifi 0771 wifi wifi
+    mkdir /data/vendor/wifi/wpa 0770 wifi wifi
+    mkdir /data/vendor/wifi/wpa/sockets 0770 wifi wifi
+    mkdir /data/vendor/wifi/hostapd 0770 wifi wifi
+    mkdir /data/vendor/wifi/hostapd/sockets 0770 wifi wifi

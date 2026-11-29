@@ -203,6 +203,36 @@ SOONG_CONFIG_minigbm_platform := rockchip
 USE_XML_AUDIO_POLICY_CONF := 1
 
 # ---------------------------------------------------------------------------
+# WiFi（模拟射频，无真实空口）
+# ---------------------------------------------------------------------------
+# 板载 WiFi 模组的驱动尚未适配，vendor HAL 采用 emulator 的 libwifi-hal-emu：
+# build/make/core/board_config_wifi.mk:22 把本变量导出为 soong config
+# wifi.board_wlan_device，frameworks/opt/net/wifi/libwifi_hal/Android.bp 的
+# emulator 分支据此把 libwifi-hal-emu 链进 libwifi-hal.so。
+# HAL 通过 nl80211 操作 mac80211_hwsim 注册的虚拟接口，内核侧选项见
+# kernel-6.18/common/arch/arm64/configs/orangepi3b_gki.fragment。
+# 该实现只能连接同一虚拟射频集合内的模拟接入点，不支持真实空口。
+BOARD_WLAN_DEVICE := emulator
+
+# wpa_supplicant / hostapd 使用的 Android 私有驱动命令实现。emulator 的
+# lib_driver_cmd_simulated 提供 wpa_driver_nl80211_driver_cmd（STOP/START 等）；
+# 不设置时 external/wpa_supplicant_8/board_config_wpa_supplicant.mk:74-78 会
+# 退回 stub lib，行为与 emulator 不一致，排查问题时会多一个变量。
+BOARD_HOSTAPD_PRIVATE_LIB := //device/generic/goldfish/wifi/wpa_supplicant_8_lib:lib_driver_cmd_simulated
+BOARD_WPA_SUPPLICANT_PRIVATE_LIB := //device/generic/goldfish/wifi/wpa_supplicant_8_lib:lib_driver_cmd_simulated
+
+# 显式声明驱动为 nl80211（emulator 同款）。这两个变量只接受 NL80211，
+# 声明为其它值会由 external/wpa_supplicant_8/board_config_wpa_supplicant.mk 直接报错。
+BOARD_WPA_SUPPLICANT_DRIVER := NL80211
+BOARD_HOSTAPD_DRIVER := NL80211
+
+# wpa_supplicant 以 AIDL 服务（android.hardware.wifi.supplicant.ISupplicant/default）
+# 由 init 拉起。不设置该项时 wpa_supplicant 模块不携带 init rc，WifiService 找不到
+# supplicant 服务，WiFi 无法启用（enable 会一直停在 starting）。
+# 对应 rc 需要 /data/vendor/wifi/wpa/sockets，目录由 init.orangepi_3b.rc 创建。
+WIFI_HIDL_UNIFIED_SUPPLICANT_SERVICE_RC_ENTRY := true
+
+# ---------------------------------------------------------------------------
 # SELinux 与硬件接口清单
 # ---------------------------------------------------------------------------
 # 厂商实现目录使用实际路径，便于 Soong/日志定位；后续若引入软链接仍需保持实际路径写法。

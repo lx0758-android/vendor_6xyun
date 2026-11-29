@@ -1,0 +1,3 @@
+# WiFi HAL 写入的版本信息属性（hardware/interfaces/wifi/aidl/default/wifi_chip.cpp）。
+vendor.wlan.firmware.version   u:object_r:vendor_wlan_versions_prop:s0 exact string
+vendor.wlan.driver.version     u:object_r:vendor_wlan_versions_prop:s0 exact string
