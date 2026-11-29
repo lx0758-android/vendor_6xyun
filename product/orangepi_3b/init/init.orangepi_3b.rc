@@ -64,3 +64,13 @@ on boot
 # 首个音频请求落在未配置的通路上。服务是一次性任务，失败只留下日志。
 on post-fs-data
     exec_start vendor.audio-route-setup
+
+    # drm_hwcomposer 需要写 DSI 面板背光的 brightness/bl_power（HWC 以 system
+    # 身份运行）。不放开这两项时 HWC 每次调亮度都会得到 EACCES，composer 的
+    # brightness 命令失败；拖动亮度滑块（连续步进）时表现为整屏闪/黑一下。
+    # 放在 post-fs-data 是为了晚于 late-fs 的模块加载、早于 boot 阶段的
+    # class_start hal。
+    chown system system /sys/class/backlight/rpi_touchscreen/brightness
+    chown system system /sys/class/backlight/rpi_touchscreen/bl_power
+    chmod 0660 /sys/class/backlight/rpi_touchscreen/brightness
+    chmod 0660 /sys/class/backlight/rpi_touchscreen/bl_power
