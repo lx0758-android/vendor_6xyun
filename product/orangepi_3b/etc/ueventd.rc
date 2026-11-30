@@ -11,5 +11,20 @@
 # 与 /dev/teepriv0（supplicant 专用，处理 RPC）。supplicant 以 root 运行，
 # 普通世界 HAL 以 system 身份运行，因此 tee0 放给 system 组；teepriv0 只留给
 # root，避免任意进程冒充 supplicant 回应安全世界的请求。
-/dev/tee[0-9]*       0660   root   system
-/dev/teepriv[0-9]*   0600   root   root
+/dev/tee*            0660   root   system
+/dev/teepriv*        0600   root   root
+
+# UWE5622 蓝牙传输与射频开关
+#
+# 蓝牙 HCI HAL 以 bluetooth 用户运行，直接打开 tty 收发 H4 帧；
+# 芯片上电/下电通过写 /dev/rfkill 完成。两者都只给 bluetooth 组读写，
+# 其它进程不能直接驱动控制器。
+#
+# tty 节点由 tty_register_device() 创建（tty-sdio/tty.c 的 driver->name =
+# "ttyBT"），设备名是 ttyBT0；rfkill 是内核全局 misc 设备。
+#
+# 注意：ueventd 的路径匹配里，只有出现在末尾的 '*' 才按前缀匹配，且不识别
+# '[0-9]'；写成 /dev/ttyBT[0-9]* 会被当成前缀 "/dev/ttyBT[0-9]"，永远匹配
+# 不到 ttyBT0，节点就保持默认的 0600 root root。这里必须用 '/dev/ttyBT*'。
+/dev/ttyBT*          0660   bluetooth   bluetooth
+/dev/rfkill          0660   bluetooth   bluetooth

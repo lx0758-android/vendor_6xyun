@@ -1,0 +1,7 @@
+<manifest version="1.0" type="device">
+    <!-- UWE5622 的 HCI HAL：HAL 直接拥有 /dev/ttyBT0（H4），不依赖内核 hci0。 -->
+    <hal format="aidl">
+        <name>android.hardware.bluetooth</name>
+        <fqname>IBluetoothHci/default</fqname>
+    </hal>
+</manifest>

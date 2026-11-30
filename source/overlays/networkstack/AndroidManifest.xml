@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    NetworkStack 联网校验地址覆盖。
+
+    targetPackage 必须与 packages/modules/NetworkStack/AndroidManifest.xml 的
+    package 一致（com.android.networkstack）。isStatic=true 表示随开机自动
+    应用，不需要 cmd overlay enable。
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+        package="com.android.networkstack.overlay.orangepi_3b"
+        android:versionCode="1"
+        android:versionName="1.0">
+    <overlay android:targetPackage="com.android.networkstack"
+             android:targetName="NetworkStackConfig"
+             android:isStatic="true"
+             android:priority="100" />
+
+    <application android:hasCode="false" />
+</manifest>

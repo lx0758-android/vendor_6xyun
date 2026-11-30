@@ -1,0 +1,20 @@
+// 联网校验探测地址的产品级覆盖（静态 RRO）。
+//
+// NetworkStack 的 res/values/config.xml 明确要求 OEM：
+//   * 不要改 default_captive_portal_*；
+//   * 通过 runtime resource overlay 覆盖 config_captive_portal_*。
+// overlayable 的 policy 是 product|system|vendor，因此 product 分区的静态
+// overlay 是允许的。默认值指向 Google，国内不可达，会让已联网的 WiFi 被
+// 误判为“无网络”。
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+runtime_resource_overlay {
+    name: "NetworkStackOverlay6xyun",
+    certificate: "platform",
+    resource_dirs: ["res"],
+    manifest: "AndroidManifest.xml",
+    product_specific: true,
+    sdk_version: "current",
+}

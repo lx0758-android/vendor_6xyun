@@ -11,6 +11,17 @@
 # 厂商固件
 /(vendor|system/vendor)/firmware(/.*)? u:object_r:vendor_firmware_file:s0
 
+# 蓝牙 HCI 传输与射频开关
+#
+# tty 节点复用 AOSP 为“HAL 直接持有蓝牙串口”准备的类型 hci_attach_dev
+# （system/sepolicy/public/device.te），hal_bluetooth 已具备其读写权限。
+# rfkill 使用本板新增的 rfkill_device 类型（file.te）。
+/dev/ttyBT[0-9]*        u:object_r:hci_attach_dev:s0
+/dev/rfkill             u:object_r:rfkill_device:s0
+
+# 厂商蓝牙 HCI HAL：沿用 AOSP 蓝牙默认执行类型，进入 hal_bluetooth_default 域。
+/(vendor|system/vendor)/bin/hw/android\.hardware\.bluetooth-service\.6xyun u:object_r:hal_bluetooth_default_exec:s0
+
 # 板载音频路由初始化工具（init 在 on boot 阶段一次性启动）
 /(vendor|system/vendor)/bin/audio-route-setup u:object_r:audio_route_exec:s0
 

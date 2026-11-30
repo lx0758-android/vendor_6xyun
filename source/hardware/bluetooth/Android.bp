@@ -1,0 +1,56 @@
+// UWE5622 蓝牙 HCI HAL（vendor）。
+//
+// 与 AOSP 默认 HAL 的区别见 BluetoothHci.h 顶部注释与 openspec 变更
+// orangepi-3b-wireless-bringup 的 design.md D2/D3。
+//
+// 复用上游静态库，不修改 hardware/interfaces/bluetooth：
+//   android.hardware.bluetooth.hci    H4 组包 / 拆包
+//   android.hardware.bluetooth.async  非阻塞 fd watcher
+//   libbluetooth_offload_hal          hal/ffi.h 的 IBluetoothHci 抽象与 AIDL 服务注册
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_defaults {
+    name: "android.hardware.bluetooth-service-6xyun-defaults",
+    vendor: true,
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    shared_libs: [
+        "android.hardware.bluetooth-V1-ndk",
+        "libbase",
+        "libbinder_ndk",
+        "libcutils",
+        "liblog",
+        "libutils",
+    ],
+    static_libs: [
+        "android.hardware.bluetooth.async",
+        "android.hardware.bluetooth.hci",
+        "libbluetooth_offload_hal",
+    ],
+}
+
+cc_library_static {
+    name: "libbluetoothhciimpl-6xyun",
+    defaults: ["android.hardware.bluetooth-service-6xyun-defaults"],
+    srcs: ["BluetoothHci.cpp"],
+}
+
+cc_binary {
+    name: "android.hardware.bluetooth-service.6xyun",
+    relative_install_path: "hw",
+    init_rc: ["bluetooth-service-6xyun.rc"],
+    vintf_fragments: [":manifest_android.hardware.bluetooth-service.6xyun.xml"],
+    defaults: ["android.hardware.bluetooth-service-6xyun-defaults"],
+    srcs: ["service.cpp"],
+    static_libs: ["libbluetoothhciimpl-6xyun"],
+}
+
+filegroup {
+    name: "manifest_android.hardware.bluetooth-service.6xyun.xml",
+    srcs: ["bluetooth-service-6xyun.xml"],
+}

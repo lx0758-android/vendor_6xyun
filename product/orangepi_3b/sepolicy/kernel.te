@@ -1,0 +1,9 @@
+# 内核固件加载（request_firmware）读取 /vendor/firmware
+#
+# WCN 核（uwe5622_bsp_sdio / sprdwl_ng）在 kworker 上下文里通过
+# request_firmware() 读取 /vendor/firmware/wcnmodem.bin，SELinux 上下文是
+# kernel 域、文件类型是本板的 vendor_firmware_file。AOSP 只给了
+# kernel self:system firmware_load，没有覆盖厂商固件目录，因此这里补齐；
+# 否则 enforcing 模式下会得到 read/open/firmware_load 拒绝，固件加载失败。
+allow kernel vendor_firmware_file:file r_file_perms;
+allow kernel vendor_firmware_file:system firmware_load;

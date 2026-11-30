@@ -1,0 +1,4 @@
+service vendor.bluetooth-6xyun /vendor/bin/hw/android.hardware.bluetooth-service.6xyun
+    class hal
+    user bluetooth
+    group bluetooth

@@ -94,6 +94,54 @@ _AUDIO_MODULES := $(foreach m,$(AUDIO_MODULES_ORDER),\
     $(if $(wildcard $(KERNEL_MODULES_DIR)/$(notdir $(m))),$(m)))
 KERNEL_MODULES_LOAD := \
     $(filter-out $(_AUDIO_MODULES),$(KERNEL_MODULES_LOAD)) $(_AUDIO_MODULES)
+
+# 无线模块加载顺序
+#
+# UWE5622 由三个模块组成，依赖方向是 SDIO 核 → WiFi / 蓝牙：
+#   uwe5622_bsp_sdio.ko  提供 wcn_bus 与 SDIO 通道（导出符号）
+#   sprdwl_ng.ko         WiFi，链接上面的符号
+#   sprdbt_tty.ko        蓝牙 tty，同样链接上面的符号
+# modules.load 的默认顺序按构建目录排列，不表达这个依赖；这里按模块名从
+# 现有清单中摘出并重新追加，保留 dist 中的真实路径，顺序即加载顺序。
+# 只处理确实存在的条目，未构建对应模块时不会产生无效加载项。
+#
+# sprdwl_ng 不能放在首阶段加载：它的 probe 会立即让 CP2 下载
+# /vendor/firmware/wcnmodem.bin，而 init 的 LoadKernelModules() 先于
+# DoFirstStageMount() 执行，此时 super 里的 vendor 逻辑分区还没挂载，
+# request_firmware() 只能拿到 -ENOENT。SDIO 核只解析设备树、不读固件，
+# 蓝牙 tty 的 probe 也不读固件，二者仍留在首阶段；WiFi 模块除保留在
+# vendor_boot ramdisk 外，另复制一份到 /vendor/lib/modules，由
+# init.orangepi_3b.wifi.rc 在 post-fs-data 阶段用 init 的 insmod 加载。
+WIRELESS_MODULES_ORDER := \
+    uwe5622_bsp_sdio.ko \
+    sprdbt_tty.ko
+_WIRELESS_MODULES := $(foreach m,$(WIRELESS_MODULES_ORDER),\
+    $(filter %/$(m),$(KERNEL_MODULES_LOAD)))
+KERNEL_MODULES_LOAD := \
+    $(filter-out $(_WIRELESS_MODULES),$(KERNEL_MODULES_LOAD)) $(_WIRELESS_MODULES)
+KERNEL_MODULES_LOAD := $(filter-out %/sprdwl_ng.ko,$(KERNEL_MODULES_LOAD))
+
+# 延迟加载需要模块出现在 /vendor 分区：post-fs-data 的 vendor_init 子上下文在
+# NS_DEFAULT 挂载命名空间中，看不到首阶段 ramdisk 的 /lib/modules（实测
+# insmod 报 ENOENT）。Soong 没有“预编译内核模块装到 /vendor/lib/modules”的
+# 模块类型（cc_prebuilt_library_shared 要求 ET_DYN，内核 .ko 是 ET_REL），
+# 只能走 PRODUCT_COPY_FILES；AOSP 为此提供了专门的开关关闭 ELF 预编译检查。
+BUILD_BROKEN_ELF_PREBUILT_PRODUCT_COPY_FILES := true
+PRODUCT_COPY_FILES += \
+    $(KERNEL_DIR)/sprdwl_ng.ko:$(TARGET_COPY_OUT_VENDOR)/lib/modules/sprdwl_ng.ko
+
+# 模拟射频只作为诊断回退：真实驱动模式下不加载 mac80211_hwsim，
+# 避免虚拟 wlan0 与真实 wlan0 的接口名竞争。模块仍保留在 ramdisk 中，
+# 需要时可以在设备上手动 insmod。
+#
+# 注意两个坑：
+#   * ORANGEPI_WIFI_SIMULATED 在 ProductConfig.mk 里用 ?= 定义为 false，求值
+#     先于本文件的条件判断，不能写 ifeq ($(VAR),)（那会永远跳过剔除）；
+#   * 从内核 dist 读入的 modules.load 条目带路径，而打包后的清单是裸文件名，
+#     两种形式都要匹配。
+ifneq ($(ORANGEPI_WIFI_SIMULATED),true)
+KERNEL_MODULES_LOAD := $(filter-out mac80211_hwsim.ko %/mac80211_hwsim.ko,$(KERNEL_MODULES_LOAD))
+endif
 BOARD_VENDOR_RAMDISK_KERNEL_MODULES := $(KERNEL_MODULES_KOS)
 BOARD_VENDOR_RAMDISK_KERNEL_MODULES_LOAD := $(KERNEL_MODULES_LOAD)
 # 不得对厂商 ramdisk 中的模块做裁剪：裁剪会破坏模块签名，
@@ -226,25 +274,34 @@ SOONG_CONFIG_minigbm_platform := rockchip
 USE_XML_AUDIO_POLICY_CONF := 1
 
 # ---------------------------------------------------------------------------
-# WiFi（模拟射频，无真实空口）
+# WiFi
 # ---------------------------------------------------------------------------
-# 板载 WiFi 模组的驱动尚未适配，vendor HAL 采用 emulator 的 libwifi-hal-emu：
-# build/make/core/board_config_wifi.mk:22 把本变量导出为 soong config
-# wifi.board_wlan_device，frameworks/opt/net/wifi/libwifi_hal/Android.bp 的
-# emulator 分支据此把 libwifi-hal-emu 链进 libwifi-hal.so。
-# HAL 通过 nl80211 操作 mac80211_hwsim 注册的虚拟接口，内核侧选项见
-# kernel-6.18/common/arch/arm64/configs/orangepi3b_gki.fragment。
-# 该实现只能连接同一虚拟射频集合内的模拟接入点，不支持真实空口。
+# 板载无线组合芯片为 UNISOC UWE5622（SDIO，WiFi 与蓝牙共用）。
+#
+# ORANGEPI_WIFI_SIMULATED 是产品级开关（默认 false，定义在 ProductConfig.mk）。
+#   false：BOARD_WLAN_DEVICE := unisoc，链接 vendor 的 libwifi-hal-uni
+#          （vendor/6xyun/source/hardware/wifi），操作真实 wlan0。
+#   true ：BOARD_WLAN_DEVICE := emulator，链接 goldfish 的 libwifi-hal-emu，
+#          由 mac80211_hwsim 提供虚拟射频，仅用于诊断回退。
+# build/make/core/board_config_wifi.mk 把本变量导出为 soong config
+# wifi.board_wlan_device，frameworks/opt/net/wifi/libwifi_hal/Android.bp
+# 的 unisoc/emulator 分支据此选择 vendor HAL。
+ifeq ($(ORANGEPI_WIFI_SIMULATED),true)
 BOARD_WLAN_DEVICE := emulator
 
-# wpa_supplicant / hostapd 使用的 Android 私有驱动命令实现。emulator 的
-# lib_driver_cmd_simulated 提供 wpa_driver_nl80211_driver_cmd（STOP/START 等）；
-# 不设置时 external/wpa_supplicant_8/board_config_wpa_supplicant.mk:74-78 会
-# 退回 stub lib，行为与 emulator 不一致，排查问题时会多一个变量。
+# emulator 的 lib_driver_cmd_simulated 提供 wpa_driver_nl80211_driver_cmd
+# （STOP/START 等）；不设置时 wpa_supplicant 会退回 stub lib。
 BOARD_HOSTAPD_PRIVATE_LIB := //device/generic/goldfish/wifi/wpa_supplicant_8_lib:lib_driver_cmd_simulated
 BOARD_WPA_SUPPLICANT_PRIVATE_LIB := //device/generic/goldfish/wifi/wpa_supplicant_8_lib:lib_driver_cmd_simulated
+else
+BOARD_WLAN_DEVICE := unisoc
 
-# 显式声明驱动为 nl80211（emulator 同款）。这两个变量只接受 NL80211，
+# 真实驱动走标准 nl80211 命令路径；私有 driver cmd 库保持未设置，
+# wpa_supplicant/hostapd 使用 stub 实现（外部构建脚本会置
+# wpa_supplicant_use_stub_lib=true），不需要厂商私有命令通道。
+endif
+
+# 显式声明驱动为 nl80211。这两个变量只接受 NL80211，
 # 声明为其它值会由 external/wpa_supplicant_8/board_config_wpa_supplicant.mk 直接报错。
 BOARD_WPA_SUPPLICANT_DRIVER := NL80211
 BOARD_HOSTAPD_DRIVER := NL80211

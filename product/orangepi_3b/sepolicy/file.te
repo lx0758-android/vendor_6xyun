@@ -9,3 +9,7 @@ type sysfs_touch_gesture, sysfs_type, fs_type;
 
 # 校验分区（本阶段空置，类型先就位）
 type vbmeta_block_device, dev_type;
+
+# /dev/rfkill：内核 rfkill 全局开关设备。蓝牙 HAL 通过它解除/恢复软阻塞，
+# 内核驱动在该路径上完成 UWE5622 的上电与厂商初始化。
+type rfkill_device, dev_type;

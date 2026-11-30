@@ -32,6 +32,16 @@ PRODUCT_MANUFACTURER := Xunlong
 PRODUCT_CHARACTERISTICS := tablet
 
 # ---------------------------------------------------------------------------
+# 无线能力产品开关
+# ---------------------------------------------------------------------------
+# 板载 UWE5622 提供真实 WiFi/蓝牙。模拟射频（mac80211_hwsim + goldfish
+# WiFi HAL）只保留为诊断回退，默认关闭。
+#   ORANGEPI_WIFI_SIMULATED=true 时切回模拟栈（BoardConfig.mk 与内核模块
+#   加载清单都跟随该开关）。
+# 本文件先于 BoardConfig.mk 解析，因此开关在这里定义、在 BoardConfig 读取。
+ORANGEPI_WIFI_SIMULATED ?= false
+
+# ---------------------------------------------------------------------------
 # 镜像产物开关
 # ---------------------------------------------------------------------------
 PRODUCT_BUILD_BOOT_IMAGE := true
@@ -280,28 +290,50 @@ PRODUCT_COPY_FILES += \
     frameworks/native/data/etc/android.hardware.ethernet.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.ethernet.xml
 
 # ---------------------------------------------------------------------------
-# WiFi（模拟射频，无真实空口）
+# 无线：UWE5622 真实空口（WiFi + 蓝牙共用一颗芯片）
 #
-# 板载 WiFi 模组的驱动尚未适配（当前没有可用的无线接口）：本阶段内核用
-# mac80211_hwsim 提供虚拟射频，vendor HAL 用 goldfish 的 libwifi-hal-emu
-# （由 BoardConfig.mk 的 BOARD_WLAN_DEVICE 选中），
-# 服务以 vendor APEX 形式打包，VINTF 片段与执行文件标签随 APEX 自带。
-# 能力边界：只能扫描/关联同一虚拟射频集合内的模拟接入点，不能连接真实 AP。
+# 相关规格：openspec 的 device/wifi-stack 与 device/bluetooth-stack。
+# 能力边界：2.4 GHz STA/AP；不提供 P2P/NAN/RTT，不声明对应特性。
 #
 # 特性声明是必需的，不只是"说明能力"：SystemServer 只在 FEATURE_WIFI 存在时
 # 启动 WifiService（services/java/com/android/server/SystemServer.java:2254），
 # 缺失时 Context.WIFI_SERVICE 为 null，Settings 的
 # WifiVerboseLoggingPreferenceController.updateState() 会直接空引用崩溃。
 # ---------------------------------------------------------------------------
-PRODUCT_SOONG_NAMESPACES += device/generic/goldfish   # libwifi-hal-emu / lib_driver_cmd_simulated
+
+# 固件：内核驱动从 /vendor/firmware 加载（内核命令行 firmware_class.path
+# 与设备树 unisoc,btwf-file-name 都指向这里）。这些是厂商闭源二进制，
+# 来源、版本与替换方法见 vendor/6xyun/source/prebuilts/firmware/README.md。
+PRODUCT_COPY_FILES += \
+    vendor/6xyun/source/prebuilts/firmware/wcnmodem.bin:$(TARGET_COPY_OUT_VENDOR)/firmware/wcnmodem.bin \
+    vendor/6xyun/source/prebuilts/firmware/bt_configure_pskey.ini:$(TARGET_COPY_OUT_VENDOR)/firmware/bt_configure_pskey.ini \
+    vendor/6xyun/source/prebuilts/firmware/bt_configure_rf.ini:$(TARGET_COPY_OUT_VENDOR)/firmware/bt_configure_rf.ini \
+    vendor/6xyun/source/prebuilts/firmware/wifi_2355b001_1ant.ini:$(TARGET_COPY_OUT_VENDOR)/firmware/wifi_2355b001_1ant.ini
+
+# WiFi：vendor HAL 由 BOARD_WLAN_DEVICE 选择。真实驱动模式链接
+# vendor/6xyun/source/hardware/wifi 的 libwifi-hal-uni；模拟回退模式链接
+# goldfish 的 libwifi-hal-emu，并额外打包虚拟射频创建工具。
+PRODUCT_SOONG_NAMESPACES += vendor/6xyun/source/hardware/wifi
 
 PRODUCT_PACKAGES += \
     com.android.hardware.wifi \
     wpa_supplicant \
-    hostapd \
-    mac80211_create_radios
+    hostapd
 
-# wifi.interface 必须与运行期实际注册的接口名一致：hwsim 默认第一个射频为 wlan0。
+ifeq ($(ORANGEPI_WIFI_SIMULATED),true)
+PRODUCT_SOONG_NAMESPACES += device/generic/goldfish   # libwifi-hal-emu / lib_driver_cmd_simulated
+PRODUCT_PACKAGES += mac80211_create_radios
+else
+# sprdwl_ng 的 probe 会立即下载 /vendor/firmware/wcnmodem.bin，不能放在
+# init 首阶段（那时 /vendor 还没挂载）。模块由 post-fs-data 阶段的 insmod
+# 从 vendor_boot ramdisk 加载；见 init/init.orangepi_3b.wifi.rc 与
+# BoardConfig.mk 的模块清单说明。
+PRODUCT_COPY_FILES += \
+    vendor/6xyun/product/orangepi_3b/init/init.orangepi_3b.wifi.rc:$(TARGET_COPY_OUT_VENDOR)/etc/init/init.orangepi_3b.wifi.rc
+endif
+
+# wifi.interface 必须与运行期实际注册的接口名一致。UWE5622 驱动创建的
+# 第一个 STA 接口是 wlan0；模拟回退时 hwsim 的第一个射频同样是 wlan0。
 # 不声明 wifi.direct.interface —— 本阶段不提供 P2P，也不声明对应特性。
 PRODUCT_VENDOR_PROPERTIES += \
     wifi.interface=wlan0
@@ -309,9 +341,69 @@ PRODUCT_VENDOR_PROPERTIES += \
 PRODUCT_COPY_FILES += \
     frameworks/native/data/etc/android.hardware.wifi.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.wifi.xml
 
-# wpa_supplicant 全局配置（emulator 同款三项：关闭扫描 offload、wowlan 触发、ap_scan）。
+# wpa_supplicant 全局配置。三项取值沿用 AOSP 通用推荐：关闭扫描 offload、
+# wowlan 触发、ap_scan=1；UWE5622 是 nl80211 全功能驱动，不走 offload。
 PRODUCT_COPY_FILES += \
-    device/generic/goldfish/wifi/wpa_supplicant.conf:$(TARGET_COPY_OUT_VENDOR)/etc/wifi/wpa_supplicant.conf
+    vendor/6xyun/product/orangepi_3b/etc/wifi/wpa_supplicant.conf:$(TARGET_COPY_OUT_VENDOR)/etc/wifi/wpa_supplicant.conf
+
+# 联网校验地址覆盖。NetworkStack 默认探测 connectivitycheck.gstatic.com 与
+# www.google.com，国内不可达，会让已连上的 WiFi 被误判为“无网络”。这些
+# config_* 资源是 overlayable（policy product|system|vendor），用 product
+# 分区的静态 RRO 覆盖；不要改 default_captive_portal_*（不属于 overlayable）。
+PRODUCT_PACKAGES += \
+    NetworkStackOverlay6xyun
+
+# ---------------------------------------------------------------------------
+# 蓝牙
+#
+# 控制器由 UWE5622 提供；HCI HAL 直接拥有 /dev/ttyBT0（H4），芯片的
+# PSKEY/RF/使能由内核在 rfkill 上电路径完成（见 design.md D2/D3）。
+#
+# 蓝牙音频的 AIDL provider（android.hardware.bluetooth.audio-impl）已经由
+# com.android.hardware.audio 以 shared_libs 方式链接并随 APEX 交付，这里
+# 不再重复安装；只补 legacy hw 模块作为 HIDL 音频实现的回退。
+# ---------------------------------------------------------------------------
+PRODUCT_PACKAGES += \
+    android.hardware.bluetooth-service.6xyun \
+    audio.bluetooth.default
+
+# HAL 打开的设备节点，可在不改 HAL 的情况下换路径。
+PRODUCT_VENDOR_PROPERTIES += \
+    vendor.ser.bt-uart=/dev/ttyBT0
+
+# class_of_device：{SERVICE_CLASS, MAJOR_CLASS, MINOR_CLASS} 的十进制表示，
+# "90,2,12" 即 0x5A/0x02/0x0C（手机/平板形态的常用默认值）。
+# 两个 offload 开关显式关闭：本板没有厂商音频 offload 实现，A2DP/HFP/LE
+# 全部走 AOSP 的软件编码通路。
+# bluetooth.gd.start_timeout：框架等待 HAL initialize 的默认超时是 3s
+# （packages/modules/Bluetooth/system/gd/hal/hci_hal_impl_android.cc），
+# 首次使能要下载固件并做芯片初始化，放宽到 8s。
+#
+# 蓝牙 profile 开关：AOSP 不提供默认值，未设置时
+# BluetoothProperties::isProfileXxxEnabled() 返回 nullopt，调用方一律
+# orElse(false)，即 profile 默认全部关闭（见 system/libsysprop/srcs 生成的
+# BluetoothProperties.sysprop.cpp）。设备配置如 device/linaro/hikey 的
+# product.prop 也是显式打开。本机作为音频源端，需要：
+#   a2dp.source      向耳机/音箱推流（A2DP Source，AVDTP PSM 0x0019）
+#   avrcp.controller 读取耳机端的播放状态、发送控制命令
+#   avrcp.target     允许耳机反向控制本机播放
+#   hfp.ag           作为通话音频网关（HFP AG，RFCOMM）
+# 缺失这些属性时，耳机侧发起的 AVDTP 连接会被协议栈以
+# "Connection refused - PSM not supported" 拒绝，随后 L2CAP 因所有通道关闭
+# 超时断开，表现为"能配对、连不上"。
+PRODUCT_PROPERTY_OVERRIDES += \
+    bluetooth.device.class_of_device=90,2,12 \
+    bluetooth.gd.start_timeout=8000 \
+    bluetooth.profile.a2dp.source.enabled=true \
+    bluetooth.profile.avrcp.controller.enabled=true \
+    bluetooth.profile.avrcp.target.enabled=true \
+    bluetooth.profile.hfp.ag.enabled=true \
+    persist.bluetooth.a2dp_offload.disabled=true \
+    persist.bluetooth.leaudio_offload.disabled=true
+
+PRODUCT_COPY_FILES += \
+    frameworks/native/data/etc/android.hardware.bluetooth.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.bluetooth.xml \
+    frameworks/native/data/etc/android.hardware.bluetooth_le.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.bluetooth_le.xml
 
 # Launcher3 的 OseWidgetManager 在 OSE 信息更新时直接使用 AppWidgetManager；
 # 未声明 android.software.app_widgets 时，SystemServiceRegistry 对

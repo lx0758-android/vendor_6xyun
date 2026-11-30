@@ -1,0 +1,45 @@
+// UWE5622（UNISOC）真实 WiFi 的 legacy vendor HAL 实现。
+//
+// frameworks/opt/net/wifi/libwifi_hal/Android.bp 的 soong config 变量
+// board_wlan_device 取 "unisoc" 时，会对 libwifi-hal 应用名为
+// libwifi-hal-uni 的 cc_defaults；AOSP 树内没有这个模块，因此由本目录提供。
+//
+// 注意：cc_defaults 里的 srcs 会按“使用方模块所在目录”解析，libwifi-hal 位于
+// frameworks/opt/net/wifi/libwifi_hal，直接写 srcs: ["wifi_hal_uni.cpp"] 会
+// 被解析成 frameworks/opt/net/wifi/libwifi_hal/wifi_hal_uni.cpp 而报错。
+// 与 rtk/slsi/nxp 的做法一致，这里用 whole_static_libs 把实现注入 libwifi-hal。
+//
+// 本模块只补充 vendor 函数表里框架实际使用的入口，其余仍使用
+// initHalFuncTableWithStubs() 填好的 stub（返回 WIFI_ERROR_NOT_SUPPORTED）。
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_defaults {
+    name: "libwifi-hal-uni",
+    vendor: true,
+    whole_static_libs: ["libwifi-hal-uni-impl"],
+    shared_libs: [
+        "libbase",
+        "libcutils",
+        "liblog",
+    ],
+}
+
+cc_library_static {
+    name: "libwifi-hal-uni-impl",
+    vendor: true,
+    srcs: ["wifi_hal_uni.cpp"],
+    cflags: [
+        "-Wall",
+        "-Werror",
+        "-Wextra",
+        "-Wno-unused-parameter",
+    ],
+    header_libs: ["wifi_legacy_headers"],
+    shared_libs: [
+        "libbase",
+        "libcutils",
+        "liblog",
+    ],
+}

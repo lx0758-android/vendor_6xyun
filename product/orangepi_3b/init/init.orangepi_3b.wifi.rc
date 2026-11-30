@@ -1,0 +1,18 @@
+# UWE5622 WiFi 模块延迟加载（仅真实驱动模式打包）
+#
+# init 首阶段的 LoadKernelModules() 早于 DoFirstStageMount()，处理 modules.load
+# 时 super 里的 vendor 逻辑分区还没有挂载。sprdwl_ng 的 probe 会立刻让 CP2
+# 下载 /vendor/firmware/wcnmodem.bin，此时 request_firmware() 只能得到
+# -ENOENT，probe 失败并且要空等下载超时。
+#
+# 因此 sprdwl_ng 不进入首阶段清单；SDIO 核 uwe5622_bsp_sdio 已在首阶段加载并
+# 导出 wcn_bus 符号。这里在 post-fs-data（/vendor 已挂载）用 insmod 加载
+# /vendor/lib/modules 下的副本。不能使用 ramdisk 的 /lib/modules：本命令在
+# vendor_init 子上下文、NS_DEFAULT 挂载命名空间中执行，看不到首阶段 ramdisk。
+#
+# insmod 在 init 的 vendor_init 子上下文中执行（builtins.cpp 中 insmod 标记为
+# run_in_subcontext），模块类型是 vendor_file，AOSP 已给 vendor_init 授予
+# vendor_file 的读取与 module_load 权限。
+on post-fs-data
+    # 同步执行：确保 boot 阶段启动 wificond / wpa_supplicant 前 wlan0 已注册。
+    insmod /vendor/lib/modules/sprdwl_ng.ko

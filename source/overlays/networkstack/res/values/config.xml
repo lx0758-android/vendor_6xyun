@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    国内可达的 generate_204 端点：
+      * 小米：HTTP 204
+      * 华为：HTTPS 204
+      * vivo：HTTP 204（备用）
+
+    只覆盖 config_* 钩子，不要覆盖 default_captive_portal_*；
+    NetworkStack 的注释明确说明 default_* 不属于 overlayable。
+-->
+<resources>
+    <string name="config_captive_portal_http_url" translatable="false">http://connect.rom.miui.com/generate_204</string>
+    <string name="config_captive_portal_https_url" translatable="false">https://connectivitycheck.platform.hicloud.com/generate_204</string>
+    <string-array name="config_captive_portal_fallback_urls" translatable="false">
+        <item>http://wifi.vivo.com.cn/generate_204</item>
+        <item>http://connect.rom.miui.com/generate_204</item>
+    </string-array>
+</resources>

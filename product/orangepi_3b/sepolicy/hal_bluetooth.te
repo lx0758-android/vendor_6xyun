@@ -1,0 +1,12 @@
+# 蓝牙 HCI HAL（UWE5622）的补充策略。
+#
+# 执行文件沿用 AOSP 的 hal_bluetooth_default_exec 类型，因此域是
+# hal_bluetooth_default；系统策略里它已经是 hal_server_domain(...,
+# hal_bluetooth) 的蓝牙服务域，具备 hci_attach_dev 读写权限，不必再造一个
+# 只用于本板的域。这里只补 AOSP 未覆盖的 rfkill 开关与属性读取。
+
+# 芯片上电/下电通过 /dev/rfkill 完成（标签定义见 file.te/file_contexts）。
+allow hal_bluetooth rfkill_device:chr_file rw_file_perms;
+
+# HAL 从 vendor.ser.bt-uart 读取 tty 路径（未设置时用 /dev/ttyBT0）。
+get_prop(hal_bluetooth, vendor_default_prop)
