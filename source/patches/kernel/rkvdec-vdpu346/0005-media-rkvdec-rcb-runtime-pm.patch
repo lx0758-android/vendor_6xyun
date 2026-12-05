@@ -1,0 +1,81 @@
+From: 6xyun <6xyun@localhost>
+Subject: [PATCH] media: rkvdec: 在分配 RCB 之前恢复运行时电源
+
+现象（orangepi_3b，6.18.33 + 本目录回移的 rkvdec）：第一次 STREAMON 即
+Kernel panic：
+
+    SError Interrupt on CPU0, code 0x00000000be000011 -- SError
+    pc : __pi_memset_generic+0x170/0x188
+    lr : gen_pool_dma_zalloc_algo+0xa0/0xbc
+    rkvdec_allocate_rcb+0x158/0x238 [rockchip_vdec]
+    rkvdec_start_streaming+0x60/0xd0 [rockchip_vdec]
+    vb2_core_streamon -> v4l2_m2m_ioctl_streamon
+
+原因：rkvdec_start_streaming() 里 rkvdec_allocate_rcb() 早于任何
+pm_runtime 调用。驱动的运行时 PM 只在作业路径引用计数
+（rkvdec.c:1276 pm_runtime_resume_and_get / rkvdec.c:1188 put），
+STREAMON 时 RKVDEC 电源域还是关闭的；而 RCB 优先从 `sram` 池
+（rkvdec.c:1976 of_gen_pool_get）分配，gen_pool_dma_zalloc_align() 会对
+刚分到的 SRAM 做 memset（lib/genalloc.c:440），对未上电域内的设备存储写入
+在 arm64 上表现为异步外部中止，panic 不可恢复。
+
+修复：把 start/stop_streaming 作为一对，在分配 RCB 前
+pm_runtime_resume_and_get()，释放 RCB 后 pm_runtime_put_autosuspend()，
+错误路径同样归还引用。与作业路径的引用计数天然嵌套，不影响 autosuspend
+行为。
+
+验证：见 0006（若 SRAM 本身不可用，可先用 RAM 路径排除）
+
+---
+--- a/drivers/media/platform/rockchip/rkvdec/rkvdec.c
++++ b/drivers/media/platform/rockchip/rkvdec/rkvdec.c
+@@ -1068,6 +1068,7 @@
+ static int rkvdec_start_streaming(struct vb2_queue *q, unsigned int count)
+ {
+ 	struct rkvdec_ctx *ctx = vb2_get_drv_priv(q);
++	struct rkvdec_dev *rkvdec = ctx->dev;
+ 	const struct rkvdec_coded_fmt_desc *desc;
+ 	const struct rkvdec_variant *variant = ctx->dev->variant;
+ 	int ret;
+@@ -1079,10 +1080,21 @@
+ 	if (WARN_ON(!desc))
+ 		return -EINVAL;
+ 
+-	ret = rkvdec_allocate_rcb(ctx, variant->rcb_sizes, variant->num_rcb_sizes);
++	/*
++	 * RCB 优先分配在编解码 SRAM 上，而该 SRAM 与 VDPU 同属 RKVDEC 电源域。
++	 * streamon 是驱动第一次触碰这个域（作业路径的 pm_runtime_resume_and_get()
++	 * 要到 rkvdec_run() 才调用），域仍处于关闭状态时写 SRAM 会触发异步外部
++	 * 中止（SError），在 arm64 上直接 panic。所以必须在分配 RCB 之前把设备
++	 * 拉起来，与 rkvdec_stop_streaming() 里的 put 成对。
++	 */
++	ret = pm_runtime_resume_and_get(rkvdec->dev);
+ 	if (ret)
+ 		return ret;
+ 
++	ret = rkvdec_allocate_rcb(ctx, variant->rcb_sizes, variant->num_rcb_sizes);
++	if (ret)
++		goto err_rcb;
++
+ 	if (desc->ops->start) {
+ 		ret = desc->ops->start(ctx);
+ 		if (ret)
+@@ -1093,6 +1105,8 @@
+ 
+ err_ops_start:
+ 	rkvdec_free_rcb(ctx);
++err_rcb:
++	pm_runtime_put_autosuspend(rkvdec->dev);
+ 
+ 	return ret;
+ }
+@@ -1132,6 +1146,9 @@
+ 			desc->ops->stop(ctx);
+ 
+ 		rkvdec_free_rcb(ctx);
++
++		/* 与 rkvdec_start_streaming() 里分配 RCB 前的 resume 成对 */
++		pm_runtime_put_autosuspend(ctx->dev->dev);
+ 	}
+ 
+ 	rkvdec_queue_cleanup(q, VB2_BUF_STATE_ERROR);

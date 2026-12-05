@@ -1,0 +1,34 @@
+From: 6xyun <6xyun@localhost>
+Subject: [PATCH] Android.bp: disable clippy for the ccdec module
+
+AOSP 对 Rust 模块默认跑 clippy 并带 `-D warnings`。cros-codecs 的
+`libcros_codecs_defaults` 已经因为同样的原因设了 `lints: "none"`
+（见 TODO(b/382119688)），但 `ccdec` 是独立的 `rust_test` 模块，没有继承
+这份 defaults，于是被新版 clippy 的新 lint 直接中断：
+
+    error: there is no need to manually implement bit rotation
+      --> system/cros-codecs/examples/ccdec/md5.rs:45:5
+      | (x << n) | (x >> (32 - n))   help: x.rotate_left(n)
+      = note: -D clippy::manual_rotate implied by -D warnings
+
+这是工具链比 crate 年代新导致的，不是代码缺陷。ccdec 只用于本地排障，
+不随量产镜像交付，沿用上游对该 crate 的既有选择（关闭 lints），不去逐条
+改写与 AOSP 版本无关联的示例代码。
+
+验证：
+  m ccdec
+
+---
+diff --git a/Android.bp b/Android.bp
+--- a/Android.bp
++++ b/Android.bp
+@@ -119,6 +119,9 @@
+         "libargh",
+         "libserde_json",
+     ],
++    // 与 libcros_codecs_defaults 一致：本 crate 尚未按 AOSP clippy（-D warnings）
++    // 清理，ccdec 里的 manual_rotate 等新 lint 会直接中断构建。
++    lints: "none",
+     // TODO(b/394365384): Group shared dependencies with rust_defaults
+     enabled: false,
+     arch: {

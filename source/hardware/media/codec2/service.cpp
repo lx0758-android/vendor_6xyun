@@ -12,6 +12,7 @@
 #include <string>
 
 #include <android-base/logging.h>
+#include <android-base/properties.h>
 #include <android/binder_manager.h>
 #include <android/binder_process.h>
 #include <minijail.h>
@@ -23,6 +24,7 @@
 #include <v4l2_codec2/v4l2/V4L2ComponentCommon.h>
 
 #include "EncoderUsageOverride.h"
+#include "rkvdec/c2/RkvdecC2Decoder.h"
 
 namespace {
 
@@ -44,7 +46,13 @@ constexpr char kStoreName[] = "android.componentStore.v4l2.rkvenc";
 
 int main(int /* argc */, char** /* argv */) {
     signal(SIGPIPE, SIG_IGN);
-    android::SetUpMinijail(kBaseSeccompPolicyPath, kExtSeccompPolicyPath);
+    // 调试开关：定位 seccomp 问题时可用 debug.codec2.noseccomp=1 临时关闭。
+    // 默认仍启用 seccomp。
+    if (!android::base::GetBoolProperty("debug.codec2.noseccomp", false)) {
+        android::SetUpMinijail(kBaseSeccompPolicyPath, kExtSeccompPolicyPath);
+    } else {
+        LOG(WARNING) << "seccomp disabled by debug.codec2.noseccomp";
+    }
 
     ABinderProcess_setThreadPoolMaxThreadCount(kThreadCount);
     ABinderProcess_startThreadPool();
@@ -55,6 +63,11 @@ int main(int /* argc */, char** /* argv */) {
                     &::android::CreateV4L2EncoderFactoryWithCpuReadableInput);
     builder.encoder(::android::V4L2ComponentName::kHEVCEncoder, ::android::VideoCodec::HEVC,
                     &::android::CreateV4L2EncoderFactoryWithCpuReadableInput);
+    // 解码：主线 stateless V4L2（rkvdec）+ cros-codecs。
+    builder.decoder("c2.rkvdec.avc.decoder", ::android::VideoCodec::H264,
+                    &::android::CreateRkvdecAvcDecoderFactory);
+    builder.decoder("c2.rkvdec.hevc.decoder", ::android::VideoCodec::HEVC,
+                    &::android::CreateRkvdecHevcDecoderFactory);
     std::shared_ptr<C2ComponentStore> c2Store = std::move(builder).build();
     if (c2Store == nullptr) {
         LOG(FATAL) << "Cannot create the v4l2 Codec2 component store.";

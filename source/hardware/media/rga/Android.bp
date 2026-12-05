@@ -1,0 +1,26 @@
+// Copyright 2026 6xyun
+//
+// RGA 2D 加速器（主线 V4L2 m2m 驱动）的独立验证工具。
+//
+// 该目录不参与产品镜像打包，只提供可手动 push 到设备运行的测试程序，
+// 用来验证 /dev/videoN 的 NV12 -> YVU420 搬运能力与吞吐。
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_binary {
+    name: "rga_m2m_test",
+    vendor: true,
+    compile_multilib: "64",
+    srcs: [
+        "test/rga_m2m_test.c",
+    ],
+    shared_libs: [
+        "liblog",
+    ],
+    cflags: [
+        "-Wall",
+        "-Werror",
+    ],
+}

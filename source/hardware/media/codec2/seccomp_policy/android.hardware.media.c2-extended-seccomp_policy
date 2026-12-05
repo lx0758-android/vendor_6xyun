@@ -20,3 +20,28 @@ epoll_pwait: 1
 
 # fd 属性操作（O_NONBLOCK / FD_CLOEXEC 的补设路径）
 fcntl: 1
+
+# 解码路径（cros-codecs + Rust std + bionic）
+#
+# 编码器只用到 eventfd/timerfd/epoll；解码在 v4l2r 初始化、capture 队列
+# mmap、以及 Rust 运行时的等待/分配路径上还会用到下面这些。先按
+# SIGSYS 的出现位置补齐，后续可按实际调用收窄。
+epoll_pwait2: 1
+sched_getaffinity: 1
+rseq: 1
+membarrier: 1
+statx: 1
+readv: 1
+sendmsg: 1
+# 软解 seccomp 策略（mediaswcodec-arm64.policy）相对 default 多出的项
+fsetxattr: 1
+setsockopt: 1
+# 线程/调度/新接口的候选（bionic + Rust std）
+getcpu: 1
+clone3: 1
+sched_setaffinity: 1
+sched_getattr: 1
+getcwd: 1
+prlimit64: 1
+close_range: 1
+fadvise64: 1

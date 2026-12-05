@@ -249,6 +249,29 @@ PRODUCT_PACKAGES += \
 PRODUCT_COPY_FILES += \
     vendor/6xyun/product/orangepi_3b/etc/ueventd.rc:$(TARGET_COPY_OUT_VENDOR)/etc/ueventd.rc
 
+# V4L2 媒体节点排障工具，只在 eng / userdebug 安装（PRODUCT_PACKAGES_DEBUG
+# 由 main.mk 按 debug tag 注入，user 版本不打包）。
+#
+# 三者都是静态可执行文件，不依赖额外共享库，既随镜像装到 /system/bin，
+# 也可以直接取 out/.../obj/EXECUTABLES/*_intermediates/ 下的产物 adb push 到
+# /data/local/tmp 使用。解码/编码 bring-up 需要枚举格式、跑 compliance、看
+# media controller 拓扑，光靠 dmesg 判断不了驱动到底注册了什么能力。
+PRODUCT_PACKAGES_DEBUG += \
+    v4l2-ctl_static \
+    media-ctl_static \
+    v4l2-compliance_static
+
+# cros-codecs 的命令行解码器（见 source/patches/aosp/system/cros-codecs/0003）。
+#
+# 必须是 vendor 变体并装在 /vendor/bin：Soong 的 Rust 默认按 dylib 链接，
+# ccdec 的 DT_NEEDED 里有 libargh.dylib.so、libcros_codecs.dylib.so 等一串
+# 只有 vendor 变体的库，而 /data/local/tmp 走 default linker namespace，
+# 检索路径里没有 /vendor/lib64，push 过去直接报 CANNOT LINK EXECUTABLE
+# （LD_LIBRARY_PATH 也会被 default namespace 过滤掉，指不过去）。
+# 由镜像安装到 /vendor/bin 时走 vendor namespace，依赖自然可见。
+PRODUCT_PACKAGES_DEBUG += \
+    ccdec_vendor
+
 # 软件编解码器跑在 APEX 里，不提供 HAL 输入面；不切到 AIDL 图形缓冲源时，
 # 创建编码输入面会因取不到输入面而空指针崩溃（投屏/录屏必现）。
 PRODUCT_VENDOR_PROPERTIES += debug.stagefright.c2inputsurface=-1

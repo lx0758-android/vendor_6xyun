@@ -1,0 +1,72 @@
+From: 6xyun <6xyun@localhost>
+Subject: [PATCH] media: rkvdec: 首次确定输出格式不应判为码流中途改格式
+
+现象（orangepi_3b，6.18.33 + 本目录回移的 rkvdec）：1080p H.264 解码
+输出全零，硬件只解 1 个宏块即报 DEC_RDY，且 sta_err/cabac 全为 0：
+
+    TAG_RKVDEC param w_mbs=1 h_mbs=1 pps_flags=0x0 dec_flags=0x0 idr=0
+    TAG_RKVDEC req ... st=2 inc=2 setup=-16
+    TAG_RKVDEC irq status=0x00000107 sta_err=0 cabac=0 slcdec=1
+    TAG_RKVDEC done=0x5 src=[00 00 01 65] dst_y=[7e 7e 7e 7e]
+
+原因：rkvdec_s_ctrl() 里检测到输出 image_fmt 变化时会调
+vb2_is_busy(capture_vq)，捕获队列已 streaming 时返回 -EBUSY：
+
+    image_fmt = desc->ops->get_image_fmt(ctx, ctrl);
+    if (rkvdec_image_fmt_changed(ctx, image_fmt)) {
+        vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx,
+                             V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+        if (vb2_is_busy(vq))
+            return -EBUSY;
+        ctx->image_fmt = image_fmt;      /* 永远走不到 */
+        rkvdec_reset_decoded_fmt(ctx);
+    }
+
+而 ctx->image_fmt 在 S_FMT(OUTPUT) 时被置为 RKVDEC_IMG_FMT_ANY
+（rkvdec.c:905 附近 rkvdec_set_coded_fmt），并且只在上面的分支里才会被
+赋予真实值。于是第一帧的 SPS 必然被判成"格式变了" -> 队列忙 -> -EBUSY，
+形成死循环。
+
+v4l2_ctrl_request_setup() 通过 try_or_set_cluster() 包住 s_ctrl，s_ctrl
+返回 -EBUSY 会让整份请求控制回滚：SPS/PPS/decode_params 全部停留在
+控制创建时的全零默认值，硬件因此按 1x1 宏块解释码流。
+
+修改：ctx->image_fmt 仍是 RKVDEC_IMG_FMT_ANY 时返回"未变化"，并在
+s_ctrl 里把首次得到的 image_fmt 记录下来（不触发 capture 格式 reset）。
+码流中途真正的格式切换（8bit<->10bit）行为不变。
+
+验证（orangepi_3b，1080p H.264 150 帧）：
+
+    param w_mbs=120 h_mbs=68 dec_flags=0x1 idr=1
+    irq rd=0x118600 wr=0x506f40
+    md5(out.yuv) = 312bc68cae784f6095616c09cdd3eec8   # 与 ffmpeg 参考一致
+
+--- a/drivers/media/platform/rockchip/rkvdec/rkvdec.c
++++ b/drivers/media/platform/rockchip/rkvdec/rkvdec.c
+@@ -47,6 +47,15 @@
+ 	if (image_fmt == RKVDEC_IMG_FMT_ANY)
+ 		return false;
+ 
++	/*
++	 * 首次确定输出格式时 ctx->image_fmt 还是 RKVDEC_IMG_FMT_ANY（初值 0），
++	 * 此时不能判为"码流中途改变了输出格式"，否则会走
++	 * s_ctrl() 的 vb2_is_busy() 分支返回 -EBUSY，导致
++	 * v4l2_ctrl_request_setup() 整体失败、stateless 控制全部丢失。
++	 */
++	if (ctx->image_fmt == RKVDEC_IMG_FMT_ANY)
++		return false;
++
+ 	return ctx->image_fmt != image_fmt;
+ }
+ 
+@@ -176,6 +185,10 @@
+ 
+ 		ctx->image_fmt = image_fmt;
+ 		rkvdec_reset_decoded_fmt(ctx);
++	} else if (ctx->image_fmt == RKVDEC_IMG_FMT_ANY &&
++		   image_fmt != RKVDEC_IMG_FMT_ANY) {
++		/* 首次确定输出格式：只记录，不改动已协商好的捕获格式 */
++		ctx->image_fmt = image_fmt;
+ 	}
+ 
+ 	return 0;

@@ -1,0 +1,63 @@
+diff --git a/BUILD.bazel b/BUILD.bazel
+index 8cb099f5bd5f..999805f82818 100644
+--- a/BUILD.bazel
++++ b/BUILD.bazel
+@@ -1179,7 +1179,10 @@ _ORANGEPI3B_MODULE_OUTS = [
+     "drivers/input/touchscreen/raspits_ft5426.ko",
+     "drivers/leds/leds-gpio.ko",
+     "drivers/media/platform/rockchip/rga/rockchip-rga.ko",
++    "drivers/media/platform/rockchip/rkvdec/rockchip-vdec.ko",
+     "drivers/media/platform/rockchip/rkvenc/rockchip-rkvenc.ko",
++    "drivers/media/v4l2-core/v4l2-h264.ko",
++    "drivers/media/v4l2-core/v4l2-vp9.ko",
+     "drivers/mmc/core/pwrseq_simple.ko",
+     "drivers/mmc/host/cqhci.ko",
+     "drivers/mmc/host/dw_mmc-pltfm.ko",
+diff --git a/arch/arm64/configs/orangepi3b_gki.fragment b/arch/arm64/configs/orangepi3b_gki.fragment
+index 67bb56604422..85899111094f 100644
+--- a/arch/arm64/configs/orangepi3b_gki.fragment
++++ b/arch/arm64/configs/orangepi3b_gki.fragment
+@@ -192,6 +192,12 @@ CONFIG_VIDEO_ROCKCHIP_RGA=m
+ # RKVENC (VEPU540) H.264 encoder.  The module is named rockchip-rkvenc.ko
+ # (composite object), see drivers/media/platform/rockchip/rkvenc/Makefile.
+ CONFIG_VIDEO_ROCKCHIP_RKVENC=m
++# VDPU346 (RK3566/RK3568) stateless H.264/HEVC decoder.  The module is named
++# rockchip-vdec.ko (composite object), see
++# drivers/media/platform/rockchip/rkvdec/Makefile.  It selects V4L2_H264 and
++# V4L2_VP9, which are tristate helpers and therefore also end up as modules
++# (v4l2-h264.ko, v4l2-vp9.ko) loaded before the decoder.
++CONFIG_VIDEO_ROCKCHIP_VDEC=m
+ 
+ # Reboot / Power off
+ # The RK809 PMIC provides the system power-off handler (rk8xx-core.c:
+diff --git a/gki/aarch64/symbols/6xyun b/gki/aarch64/symbols/6xyun
+index e21a4ea2f7b5..8977bbdcfbe3 100644
+--- a/gki/aarch64/symbols/6xyun
++++ b/gki/aarch64/symbols/6xyun
+@@ -1840,3 +1840,26 @@
+   wake_up_process
+   wakeup_source_register
+   wakeup_source_unregister
++
++# required by rockchip-vdec.ko
++  __iowrite32_copy_full
++  devm_clk_bulk_get_all_enabled
++  devm_platform_ioremap_resource_byname
++  gen_pool_dma_zalloc_align
++  iommu_map
++  media_device_register_entity
++  of_gen_pool_get
++  v4l2_apply_frmsize_constraints
++  v4l2_ctrl_new_custom
++  v4l2_ctrl_request_complete
++  v4l2_ctrl_request_setup
++  v4l2_m2m_get_curr_priv
++  v4l2_m2m_ioctl_stateless_decoder_cmd
++  v4l2_m2m_ioctl_stateless_try_decoder_cmd
++  v4l2_m2m_request_queue
++  vb2_find_buffer
++  vb2_request_buffer_cnt
++  vb2_request_validate
++
++# required by v4l2-h264.ko
++  sort_r

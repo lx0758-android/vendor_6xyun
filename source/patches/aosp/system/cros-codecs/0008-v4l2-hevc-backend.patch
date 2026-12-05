@@ -1,0 +1,1285 @@
+From: 6xyun <6xyun@localhost>
+Subject: [PATCH] device/v4l2: 增加 HEVC stateless 解码后端（含 Main10/NV15）
+
+背景：主线 stateless rkvdec（VDPU346/VDPU381）已经支持 HEVC，但
+cros-codecs 的 V4L2 后端只注册了 H.264/VP8/VP9/AV1。本补丁以 0004–0007 应用后的状态为基线。原版本是从干净上游生成的，
+与 0004–0007 的改动重复（同一批 import/cfg/queue 修改），无法顺序重放；
+现已 rebase 为只包含 HEVC 后端新增部分，0004–0007 继续作为独立补丁。
+
+本补丁补齐 HEVC
+（Main 与 Main10）：
+
+1. 新增 `src/device/v4l2/stateless/controls/h265.rs`
+   - 把 cros-codecs parser 的 Sps/Pps/PictureData 映射到
+     `v4l2_ctrl_hevc_{sps,pps,scaling_matrix,decode_params}`；
+   - 手写内核 6.18 才引入、v4l2r 绑定里没有的
+     `V4L2_CID_STATELESS_HEVC_EXT_SPS_{ST,LT}_RPS`，并按驱动声明的
+     固定数组长度（64/32）补零（`req_to_new()` 要求元素个数一致）；
+   - parser 已经把 short term RPS 完全展开，这里统一按“显式 RPS”
+     提交（不设 INTER_REF_PIC_SET_PRED）。
+
+2. 新增 `src/decoder/stateless/h265/v4l2.rs`
+   - 实现 `StatelessH265DecoderBackend`；
+   - DPB 用 `handle.timestamp() * 1000`（usec→nsec）填 uAPI；
+   - capture buffer 比 H.264 多留 8 个，给 B 帧重排留余量；
+   - Main10（bit_depth_luma_minus8 == 2）时在 STREAMON 之前把
+     CAPTURE 格式预设成 NV15。
+
+3. 注册 HEVC（controls.rs / h265.rs / c2_v4l2_decoder.rs）。
+
+4. `device.rs: alloc_request()` 先回收已完成 buffer 再判断空闲，
+   修 capture buffer 耗尽的死锁。
+
+5. `codec/h265/parser.rs`：`entry_point_offset_minus1` 由 `[u32; 32]`
+   改为 `Vec<u32>`。4K（WPP 34 行）有 33 个 entry point，原来直接
+   panic: index out of bounds。
+
+6. `video_frame/v4l2_mmap_video_frame.rs`：`fourcc()` 以驱动
+   `queue_format` 为准，10bit 时能正确报告 NV15。
+
+7. `examples/ccdec/main.rs`：NV15 时按行去掉 bytesperline padding，
+   直接输出紧凑 NV15（4 个 10bit 分量打包成 5 字节），用于逐字节
+   比对。
+
+   > 注意：为修 HEVC 的 capture buffer 死锁，`alloc_request()` 里会提前
+   > `try_dequeue_capture_buffers()`；长时间播放时可能 dequeue 到上一个
+   > 序列/flush 残留、`requests` 里已不存在的 buffer，原来的
+   > `.unwrap()` 会 panic（`Option::unwrap()` on a `None` value）。
+   > 本补丁改为找不到 request 时安全丢弃。
+
+   > 另外修正两处 timestamp 处理，否则播放超过 1 秒会崩：
+   > `V4l2CaptureBuffer::timestamp()` 原来只取 `tv_usec`，丢掉 `tv_sec`，
+   > 请求 key 与驱动的 buffer timestamp 对不上，buffer 被丢弃后
+   > `sync()` 在 120ms 后 panic；submit 时也把微秒正确拆成 sec/usec。
+
+验证（orangepi_3b）：
+
+    1080p HEVC Main 60 帧：
+      md5 = fac3d28265787be36c9f189b506f129e（与 ffmpeg 一致）
+    4K HEVC Main 30 帧：
+      md5 = e33062fb129a2a70ec89e43f96f95b08（与 ffmpeg 一致）
+    1080p HEVC Main10 60 帧：
+      md5 = caa813c35cfaf2172e11ee7629e96b84（与参考 NV15 一致）
+
+diff --git a/examples/ccdec/main.rs b/examples/ccdec/main.rs
+index 94c1b52..5ef4472 100644
+--- a/examples/ccdec/main.rs
++++ b/examples/ccdec/main.rs
+@@ -145,10 +145,7 @@ fn main() {
+         // 这里只是准备同类型的空帧壳子，`process_dqbuf()` 在出队时会把
+         // 真实的 device/格式/缓冲区句柄绑进来。与 c2_decoder.rs 中
+         // V4L2 辅助帧池的构造方式一致。
+-        V4l2MmapVideoFrame::new(
+-            Fourcc::from(b"NV12"),
+-            stream_info.display_resolution.clone(),
+-        )
++        V4l2MmapVideoFrame::new(Fourcc::from(b"NV12"), stream_info.display_resolution.clone())
+     })));
+     // This is a workaround to get "copy by clone" semantics for closure variable capture since
+     // Rust lacks the appropriate syntax to express this concept.
+@@ -167,6 +164,35 @@ fn main() {
+         }
+         let width = job.output.as_ref().unwrap().resolution().width as usize;
+         let height = job.output.as_ref().unwrap().resolution().height as usize;
++
++        // HEVC Main10：驱动输出 NV15（4 个 10bit 分量打包成 5 字节），
++        // 这里按行去掉 bytesperline 的 padding，直接写出紧凑 NV15。
++        if job.output.as_ref().unwrap().fourcc() == Fourcc::from(b"NV15") {
++            let pitches = job.output.as_ref().unwrap().get_plane_pitch();
++            let mapping = job.output.as_ref().unwrap().map().expect("Failed to map output frame!");
++            let planes = mapping.get();
++            let y_row_bytes = width / 4 * 5;
++            // UV 行有 width 个分量（Cb/Cr 各 width/2），打包后仍是
++            // width/4*5 字节，与 Y 行相同。
++            let uv_row_bytes = width / 4 * 5;
++
++            let mut frame_data =
++                Vec::with_capacity(y_row_bytes * height + uv_row_bytes * (height / 2));
++            for y in 0..height {
++                let start = y * pitches[0];
++                frame_data.extend_from_slice(&planes[0][start..start + y_row_bytes]);
++            }
++            for y in 0..height / 2 {
++                let start = y * pitches[1];
++                frame_data.extend_from_slice(&planes[1][start..start + uv_row_bytes]);
++            }
++
++            if let Some(output) = &mut output {
++                output.write_all(&frame_data).expect("failed to write to output file");
++            }
++            return;
++        }
++
+         let luma_size = job.output.as_ref().unwrap().resolution().get_area();
+         let chroma_size = align_up(width, 2) / 2 * align_up(height, 2) / 2;
+         let mut frame_data: Vec<u8> = vec![0; luma_size + 2 * chroma_size];
+diff --git a/src/backend/v4l2/decoder/stateless.rs b/src/backend/v4l2/decoder/stateless.rs
+index d3307d2..5c3063d 100644
+--- a/src/backend/v4l2/decoder/stateless.rs
++++ b/src/backend/v4l2/decoder/stateless.rs
+@@ -103,6 +103,8 @@ pub struct V4l2StatelessDecoderBackend<V: VideoFrame> {
+     pub device: V4l2Device<V>,
+     pub stream_info: StreamInfo,
+     pub frame_counter: u64,
++    /// 需要在 STREAMON 之前预设的 CAPTURE 格式（HEVC Main10 → NV15）。
++    pub capture_format_override: Option<Fourcc>,
+ }
+ 
+ impl<V: VideoFrame> V4l2StatelessDecoderBackend<V> {
+@@ -116,6 +118,7 @@ impl<V: VideoFrame> V4l2StatelessDecoderBackend<V> {
+                 display_resolution: Resolution::from((0, 0)),
+             },
+             frame_counter: 0,
++            capture_format_override: None,
+         })
+     }
+ 
+@@ -136,7 +139,15 @@ impl<V: VideoFrame> V4l2StatelessDecoderBackend<V> {
+         self.stream_info.coded_resolution = coded_resolution;
+         self.stream_info.min_num_frames = min_num_frames;
+ 
+-        Ok(self.device.initialize_queues(fourcc, coded_resolution, min_num_frames as u32)?)
++        let capture_format =
++            self.capture_format_override.map(|fourcc| (fourcc, coded_resolution.clone()));
++
++        Ok(self.device.initialize_queues(
++            fourcc,
++            coded_resolution,
++            min_num_frames as u32,
++            capture_format,
++        )?)
+     }
+ }
+ 
+diff --git a/src/c2_wrapper/c2_v4l2_decoder.rs b/src/c2_wrapper/c2_v4l2_decoder.rs
+index 297a7f0..60eb9d6 100644
+--- a/src/c2_wrapper/c2_v4l2_decoder.rs
++++ b/src/c2_wrapper/c2_v4l2_decoder.rs
+@@ -7,6 +7,7 @@ use std::path::PathBuf;
+ use crate::c2_wrapper::c2_decoder::C2DecoderBackend;
+ use crate::decoder::stateless::av1::Av1;
+ use crate::decoder::stateless::h264::H264;
++use crate::decoder::stateless::h265::H265;
+ use crate::decoder::stateless::vp8::Vp8;
+ use crate::decoder::stateless::vp9::Vp9;
+ use crate::decoder::stateless::DynStatelessVideoDecoder;
+@@ -53,6 +54,9 @@ impl C2DecoderBackend for C2V4L2Decoder {
+             EncodedFormat::H264 => StatelessDecoder::<H264, _>::new_v4l2(BlockingMode::NonBlocking)
+                 .map_err(|_| "Failed to instantiate H264 decoder")?
+                 .into_trait_object(),
++            EncodedFormat::H265 => StatelessDecoder::<H265, _>::new_v4l2(BlockingMode::NonBlocking)
++                .map_err(|_| "Failed to instantiate H265 decoder")?
++                .into_trait_object(),
+             EncodedFormat::VP8 => StatelessDecoder::<Vp8, _>::new_v4l2(BlockingMode::NonBlocking)
+                 .map_err(|_| "Failed to instantiate VP8 decoder")?
+                 .into_trait_object(),
+diff --git a/src/codec/h265/parser.rs b/src/codec/h265/parser.rs
+index c3bb75c..0f3ec5c 100644
+--- a/src/codec/h265/parser.rs
++++ b/src/codec/h265/parser.rs
+@@ -1708,7 +1708,7 @@ pub struct SliceHeader {
+     /// num_entry_point_offsets + 1 subsets, with subset index values ranging
+     /// from 0 to num_entry_point_offsets, inclusive. See the specification for
+     /// more details.
+-    pub entry_point_offset_minus1: [u32; 32],
++    pub entry_point_offset_minus1: Vec<u32>,
+     /// Same as NumPicTotalCurr in the specification.
+     pub num_pic_total_curr: u32,
+     // Size of slice_header() in bits.
+@@ -1804,7 +1804,7 @@ impl<'a> Slice<'a> {
+             let segment_address = self.header.segment_address;
+ 
+             let offset_len_minus1 = self.header.offset_len_minus1;
+-            let entry_point_offset_minus1 = self.header.entry_point_offset_minus1;
++            let entry_point_offset_minus1 = self.header.entry_point_offset_minus1.clone();
+             let num_pic_total_curr = self.header.num_pic_total_curr;
+             let header_bit_size = self.header.header_bit_size;
+             let n_emulation_prevention_bytes = self.header.n_emulation_prevention_bytes;
+@@ -4081,9 +4081,11 @@ impl Parser {
+             hdr.num_entry_point_offsets = r.read_ue_max(max)?;
+             if hdr.num_entry_point_offsets > 0 {
+                 hdr.offset_len_minus1 = r.read_ue_max(31)?;
+-                for i in 0..hdr.num_entry_point_offsets as usize {
++                hdr.entry_point_offset_minus1.clear();
++                for _ in 0..hdr.num_entry_point_offsets as usize {
+                     let num_bits = usize::from(hdr.offset_len_minus1 + 1);
+-                    hdr.entry_point_offset_minus1[i] = r.read_bits(num_bits)?;
++                    let offset = r.read_bits(num_bits)?;
++                    hdr.entry_point_offset_minus1.push(offset);
+                 }
+             }
+         }
+diff --git a/src/decoder/stateless/h265.rs b/src/decoder/stateless/h265.rs
+index ddb9aa2..9e3910f 100644
+--- a/src/decoder/stateless/h265.rs
++++ b/src/decoder/stateless/h265.rs
+@@ -6,6 +6,8 @@
+ mod dummy;
+ #[cfg(feature = "vaapi")]
+ mod vaapi;
++#[cfg(feature = "v4l2")]
++mod v4l2;
+ 
+ use std::cell::RefCell;
+ use std::io::Cursor;
+diff --git a/src/decoder/stateless/h265/v4l2.rs b/src/decoder/stateless/h265/v4l2.rs
+new file mode 100644
+index 0000000..d0c2e4f
+--- /dev/null
++++ b/src/decoder/stateless/h265/v4l2.rs
+@@ -0,0 +1,255 @@
++// Copyright 2026 The ChromiumOS Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++use std::cell::RefCell;
++use std::rc::Rc;
++
++use v4l2r::bindings::v4l2_ctrl_hevc_decode_params;
++use v4l2r::ioctl;
++
++use crate::backend::v4l2::decoder::stateless::V4l2Picture;
++use crate::backend::v4l2::decoder::stateless::V4l2StatelessDecoderBackend;
++use crate::backend::v4l2::decoder::stateless::V4l2StatelessDecoderHandle;
++use crate::backend::v4l2::decoder::V4l2StreamInfo;
++use crate::backend::v4l2::decoder::ADDITIONAL_REFERENCE_FRAME_BUFFER;
++use crate::codec::h265::dpb::Dpb;
++use crate::codec::h265::parser::Pps;
++use crate::codec::h265::parser::Slice;
++use crate::codec::h265::parser::Sps;
++use crate::codec::h265::picture::PictureData;
++use crate::decoder::stateless::h265::RefPicListEntry;
++use crate::decoder::stateless::h265::RefPicSet;
++use crate::decoder::stateless::h265::StatelessH265DecoderBackend;
++use crate::decoder::stateless::h265::H265;
++use crate::decoder::stateless::NewPictureError;
++use crate::decoder::stateless::NewPictureResult;
++use crate::decoder::stateless::NewStatelessDecoderError;
++use crate::decoder::stateless::StatelessBackendError;
++use crate::decoder::stateless::StatelessBackendResult;
++use crate::decoder::stateless::StatelessDecoder;
++use crate::decoder::stateless::StatelessDecoderBackend;
++use crate::decoder::stateless::StatelessDecoderBackendPicture;
++use crate::decoder::BlockingMode;
++use crate::decoder::DecodedHandle;
++use crate::device::v4l2::stateless::controls::h265::build_ext_sps_lt_rps;
++use crate::device::v4l2::stateless::controls::h265::build_ext_sps_st_rps;
++use crate::device::v4l2::stateless::controls::h265::build_scaling_matrix;
++use crate::device::v4l2::stateless::controls::h265::is_long_term;
++use crate::device::v4l2::stateless::controls::h265::HevcControls;
++use crate::device::v4l2::stateless::controls::h265::HevcDpbEntry;
++use crate::device::v4l2::stateless::controls::h265::V4l2CtrlHevcDecodeParams;
++use crate::video_frame::VideoFrame;
++use crate::Fourcc;
++use crate::Rect;
++use crate::Resolution;
++
++impl V4l2StreamInfo for &Sps {
++    fn min_num_frames(&self) -> usize {
++        // 比 H.264 多留 8 个：HEVC 的 B 帧重排会让 DPB 里的参考帧长期
++        // 占用 capture buffer，缓冲太紧时 alloc_request() 会频繁进入
++        // NotEnoughOutputBuffers 的等待路径。
++        self.max_dpb_size() + ADDITIONAL_REFERENCE_FRAME_BUFFER + 8
++    }
++
++    fn coded_size(&self) -> Resolution {
++        Resolution::from((u32::from(self.width()), u32::from(self.height())))
++    }
++
++    fn visible_rect(&self) -> Rect {
++        let rect = self.visible_rectangle();
++
++        Rect { x: rect.min.x, y: rect.min.y, width: rect.max.x, height: rect.max.y }
++    }
++}
++
++impl<V: VideoFrame> StatelessDecoderBackendPicture<H265> for V4l2StatelessDecoderBackend<V> {
++    type Picture = Rc<RefCell<V4l2Picture<V>>>;
++}
++
++/// 把当前 DPB 里的图片转换成 uAPI 的 dpb 数组，并把 RPS 里的每一个
++/// 参考图片解析成 dpb 数组下标。
++fn fill_dpb_and_rps<V: VideoFrame>(
++    decode_params: &mut V4l2CtrlHevcDecodeParams,
++    dpb: &Dpb<V4l2StatelessDecoderHandle<V>>,
++    rps: &RefPicSet<V4l2StatelessDecoderHandle<V>>,
++) -> Vec<Rc<RefCell<V4l2Picture<V>>>> {
++    let mut entries = Vec::<HevcDpbEntry>::new();
++    let mut pictures = Vec::<Rc<RefCell<V4l2Picture<V>>>>::new();
++
++    for entry in dpb.entries() {
++        let pic = entry.0.borrow();
++        entries.push(HevcDpbEntry {
++            // cros-codecs 的 timestamp 单位是微秒，uAPI 要求纳秒。
++            timestamp_ns: entry.1.timestamp() * 1000,
++            pic_order_cnt: pic.pic_order_cnt_val,
++            long_term: is_long_term(pic.reference()),
++        });
++        pictures.push(entry.1.picture.clone());
++    }
++
++    decode_params.set_dpb_entries(&entries);
++
++    let index_of = |poc: i32| -> Option<u8> {
++        entries
++            .iter()
++            .position(|entry| entry.pic_order_cnt == poc)
++            .filter(|idx| *idx < entries.len().min(16))
++            .map(|idx| idx as u8)
++    };
++
++    let mut st_curr_before = Vec::new();
++    for entry in rps.ref_pic_set_st_curr_before.iter().flatten() {
++        if let Some(idx) = index_of(entry.0.borrow().pic_order_cnt_val) {
++            st_curr_before.push(idx);
++        }
++    }
++
++    let mut st_curr_after = Vec::new();
++    for entry in rps.ref_pic_set_st_curr_after.iter().flatten() {
++        if let Some(idx) = index_of(entry.0.borrow().pic_order_cnt_val) {
++            st_curr_after.push(idx);
++        }
++    }
++
++    let mut lt_curr = Vec::new();
++    for entry in rps.ref_pic_set_lt_curr.iter().flatten() {
++        if let Some(idx) = index_of(entry.0.borrow().pic_order_cnt_val) {
++            lt_curr.push(idx);
++        }
++    }
++
++    decode_params.set_rps_indices(&st_curr_before, &st_curr_after, &lt_curr);
++
++    // 参考图片也可能只出现在 foll 列表里（当前帧不直接引用，但后续帧会），
++    // 这里一并持有，避免 buffer 被提前回收。
++    for entry in rps.ref_pic_set_st_foll.iter().flatten() {
++        pictures.push(entry.1.picture.clone());
++    }
++    for entry in rps.ref_pic_set_lt_foll.iter().flatten() {
++        pictures.push(entry.1.picture.clone());
++    }
++
++    pictures
++}
++
++impl<V: VideoFrame> StatelessH265DecoderBackend for V4l2StatelessDecoderBackend<V> {
++    fn new_sequence(&mut self, sps: &Sps) -> StatelessBackendResult<()> {
++        // 10bit 时驱动会在 SPS 到达后才把输出切成 NV15，但队列在
++        // STREAMON 时已经按 NV12 分配，无法再改。这里在初始化队列之前
++        // 把 CAPTURE 格式预设成 NV15，让驱动按 10bit 计算 sizeimage。
++        self.capture_format_override =
++            if sps.bit_depth_luma_minus8 == 2 { Some(Fourcc::from(b"NV15")) } else { None };
++
++        self.new_sequence(sps, Fourcc::from(b"S265"))
++    }
++
++    fn new_picture(
++        &mut self,
++        timestamp: u64,
++        alloc_cb: &mut dyn FnMut() -> Option<
++            <<Self as StatelessDecoderBackend>::Handle as DecodedHandle>::Frame,
++        >,
++    ) -> NewPictureResult<Self::Picture> {
++        let frame = alloc_cb().ok_or(NewPictureError::OutOfOutputBuffers)?;
++        let request_buffer = match self.device.alloc_request(timestamp, frame) {
++            Ok(buffer) => buffer,
++            _ => return Err(NewPictureError::OutOfOutputBuffers),
++        };
++
++        let picture = Rc::new(RefCell::new(V4l2Picture::new(request_buffer.clone())));
++        request_buffer
++            .as_ref()
++            .borrow_mut()
++            .set_picture_ref(Rc::<RefCell<V4l2Picture<V>>>::downgrade(&picture));
++        Ok(picture)
++    }
++
++    fn begin_picture(
++        &mut self,
++        picture: &mut Self::Picture,
++        picture_data: &PictureData,
++        sps: &Sps,
++        pps: &Pps,
++        dpb: &Dpb<Self::Handle>,
++        rps: &RefPicSet<Self::Handle>,
++        slice: &Slice,
++    ) -> StatelessBackendResult<()> {
++        let mut decode_params = V4l2CtrlHevcDecodeParams::new();
++
++        // 只有当 slice 使用 SPS 里的某个 RPS 时才需要这个字段；它表示该
++        // RPS 的 NumDeltaPocs，驱动据此修正 RPS 索引。
++        let num_delta_pocs_of_ref_rps_idx = if slice.header.short_term_ref_pic_set_sps_flag {
++            sps.short_term_ref_pic_set
++                .get(usize::from(slice.header.curr_rps_idx))
++                .map(|set| set.num_delta_pocs as u8)
++                .unwrap_or(0)
++        } else {
++            0
++        };
++
++        decode_params.set_picture_data(
++            picture_data,
++            slice.header.st_rps_bits,
++            num_delta_pocs_of_ref_rps_idx,
++        );
++
++        let ref_pictures = fill_dpb_and_rps(&mut decode_params, dpb, rps);
++
++        let controls = HevcControls::new(
++            sps,
++            pps,
++            build_scaling_matrix(sps, pps),
++            v4l2_ctrl_hevc_decode_params::from(&decode_params),
++            build_ext_sps_st_rps(sps),
++            build_ext_sps_lt_rps(sps),
++        );
++
++        let request = picture.borrow_mut().request();
++        let mut request = request.as_ref().borrow_mut();
++
++        let which = request.which();
++        let mut controls = controls;
++        ioctl::s_ext_ctrls(&self.device, which, &mut controls)
++            .map_err(|e| StatelessBackendError::Other(anyhow::anyhow!(e)))?;
++
++        picture.borrow_mut().set_ref_pictures(ref_pictures);
++
++        Ok(())
++    }
++
++    fn decode_slice(
++        &mut self,
++        picture: &mut Self::Picture,
++        slice: &Slice,
++        _: &Sps,
++        _: &Pps,
++        _: &[Option<RefPicListEntry<Self::Handle>>; 16],
++        _: &[Option<RefPicListEntry<Self::Handle>>; 16],
++    ) -> StatelessBackendResult<()> {
++        const START_CODE: [u8; 3] = [0, 0, 1];
++
++        let request = picture.borrow_mut().request();
++        let mut request = request.as_ref().borrow_mut();
++
++        request.write(&START_CODE);
++        request.write(slice.nalu.as_ref());
++        Ok(())
++    }
++
++    fn submit_picture(&mut self, picture: Self::Picture) -> StatelessBackendResult<Self::Handle> {
++        let request = picture.borrow_mut().request();
++        let mut request = request.as_ref().borrow_mut();
++        request.submit()?;
++        Ok(V4l2StatelessDecoderHandle {
++            picture: picture.clone(),
++            stream_info: self.stream_info.clone(),
++        })
++    }
++}
++
++impl<V: VideoFrame> StatelessDecoder<H265, V4l2StatelessDecoderBackend<V>> {
++    pub fn new_v4l2(blocking_mode: BlockingMode) -> Result<Self, NewStatelessDecoderError> {
++        Self::new(V4l2StatelessDecoderBackend::new()?, blocking_mode)
++    }
++}
+diff --git a/src/device/v4l2/stateless/controls.rs b/src/device/v4l2/stateless/controls.rs
+index dcecf6f..86fd48b 100644
+--- a/src/device/v4l2/stateless/controls.rs
++++ b/src/device/v4l2/stateless/controls.rs
+@@ -4,5 +4,6 @@
+ 
+ pub mod av1;
+ pub mod h264;
++pub mod h265;
+ pub mod vp8;
+ pub mod vp9;
+diff --git a/src/device/v4l2/stateless/controls/h265.rs b/src/device/v4l2/stateless/controls/h265.rs
+new file mode 100644
+index 0000000..fbb8311
+--- /dev/null
++++ b/src/device/v4l2/stateless/controls/h265.rs
+@@ -0,0 +1,615 @@
++// Copyright 2026 The ChromiumOS Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++//! V4L2 stateless HEVC controls.
++//!
++//! v4l2r 已经为 `v4l2_ctrl_hevc_{sps,pps,scaling_matrix,decode_params}`
++//! 生成了绑定，但没有提供对应的 `ExtControlTrait` 类型，也没有内核 6.18 才
++//! 引入的 `V4L2_CID_STATELESS_HEVC_EXT_SPS_{ST,LT}_RPS` 动态数组结构。
++//! 这里按 v4l2r 的 VP9 做法手写控件描述与 `v4l2_ext_control` 的组装。
++//!
++//! 注意：`cros-codecs` 的 H.265 parser 会把 SPS 里的 short term RPS 完全
++//! 展开（包括 inter_ref_pic_set_prediction_flag 的情况），所以这里统一按
++//! “显式 RPS” 提交（不设置 `..._FLAG_INTER_REF_PIC_SET_PRED`），内核
++//! `st_ref_pic_set_calculate()` 就能重建出同样的 RPS。
++
++use std::any::Any;
++
++use v4l2r::bindings::v4l2_ctrl_hevc_decode_params;
++use v4l2r::bindings::v4l2_ctrl_hevc_pps;
++use v4l2r::bindings::v4l2_ctrl_hevc_scaling_matrix;
++use v4l2r::bindings::v4l2_ctrl_hevc_sps;
++use v4l2r::bindings::v4l2_ext_control;
++use v4l2r::bindings::v4l2_ext_control__bindgen_ty_1;
++use v4l2r::bindings::v4l2_hevc_dpb_entry;
++use v4l2r::bindings::v4l2_stateless_hevc_decode_mode_V4L2_STATELESS_HEVC_DECODE_MODE_FRAME_BASED as V4L2_STATELESS_HEVC_DECODE_MODE_FRAME_BASED;
++use v4l2r::bindings::v4l2_stateless_hevc_start_code_V4L2_STATELESS_HEVC_START_CODE_ANNEX_B as V4L2_STATELESS_HEVC_START_CODE_ANNEX_B;
++use v4l2r::bindings::V4L2_CID_CODEC_STATELESS_BASE;
++use v4l2r::bindings::V4L2_CID_STATELESS_HEVC_DECODE_MODE;
++use v4l2r::bindings::V4L2_CID_STATELESS_HEVC_DECODE_PARAMS;
++use v4l2r::bindings::V4L2_CID_STATELESS_HEVC_PPS;
++use v4l2r::bindings::V4L2_CID_STATELESS_HEVC_SCALING_MATRIX;
++use v4l2r::bindings::V4L2_CID_STATELESS_HEVC_SPS;
++use v4l2r::bindings::V4L2_CID_STATELESS_HEVC_START_CODE;
++use v4l2r::bindings::V4L2_HEVC_DECODE_PARAM_FLAG_IDR_PIC;
++use v4l2r::bindings::V4L2_HEVC_DECODE_PARAM_FLAG_IRAP_PIC;
++use v4l2r::bindings::V4L2_HEVC_DECODE_PARAM_FLAG_NO_OUTPUT_OF_PRIOR;
++use v4l2r::bindings::V4L2_HEVC_DPB_ENTRY_LONG_TERM_REFERENCE;
++use v4l2r::bindings::V4L2_HEVC_PPS_FLAG_CABAC_INIT_PRESENT;
++use v4l2r::bindings::V4L2_HEVC_PPS_FLAG_CONSTRAINED_INTRA_PRED;
++use v4l2r::bindings::V4L2_HEVC_PPS_FLAG_CU_QP_DELTA_ENABLED;
++use v4l2r::bindings::V4L2_HEVC_PPS_FLAG_DEBLOCKING_FILTER_CONTROL_PRESENT;
++use v4l2r::bindings::V4L2_HEVC_PPS_FLAG_DEBLOCKING_FILTER_OVERRIDE_ENABLED;
++use v4l2r::bindings::V4L2_HEVC_PPS_FLAG_DEPENDENT_SLICE_SEGMENT_ENABLED;
++use v4l2r::bindings::V4L2_HEVC_PPS_FLAG_ENTROPY_CODING_SYNC_ENABLED;
++use v4l2r::bindings::V4L2_HEVC_PPS_FLAG_LISTS_MODIFICATION_PRESENT;
++use v4l2r::bindings::V4L2_HEVC_PPS_FLAG_LOOP_FILTER_ACROSS_TILES_ENABLED;
++use v4l2r::bindings::V4L2_HEVC_PPS_FLAG_OUTPUT_FLAG_PRESENT;
++use v4l2r::bindings::V4L2_HEVC_PPS_FLAG_PPS_DISABLE_DEBLOCKING_FILTER;
++use v4l2r::bindings::V4L2_HEVC_PPS_FLAG_PPS_LOOP_FILTER_ACROSS_SLICES_ENABLED;
++use v4l2r::bindings::V4L2_HEVC_PPS_FLAG_PPS_SLICE_CHROMA_QP_OFFSETS_PRESENT;
++use v4l2r::bindings::V4L2_HEVC_PPS_FLAG_SIGN_DATA_HIDING_ENABLED;
++use v4l2r::bindings::V4L2_HEVC_PPS_FLAG_SLICE_SEGMENT_HEADER_EXTENSION_PRESENT;
++use v4l2r::bindings::V4L2_HEVC_PPS_FLAG_TILES_ENABLED;
++use v4l2r::bindings::V4L2_HEVC_PPS_FLAG_TRANSFORM_SKIP_ENABLED;
++use v4l2r::bindings::V4L2_HEVC_PPS_FLAG_TRANSQUANT_BYPASS_ENABLED;
++use v4l2r::bindings::V4L2_HEVC_PPS_FLAG_UNIFORM_SPACING;
++use v4l2r::bindings::V4L2_HEVC_PPS_FLAG_WEIGHTED_BIPRED;
++use v4l2r::bindings::V4L2_HEVC_PPS_FLAG_WEIGHTED_PRED;
++use v4l2r::bindings::V4L2_HEVC_SEI_PIC_STRUCT_FRAME;
++use v4l2r::bindings::V4L2_HEVC_SPS_FLAG_AMP_ENABLED;
++use v4l2r::bindings::V4L2_HEVC_SPS_FLAG_LONG_TERM_REF_PICS_PRESENT;
++use v4l2r::bindings::V4L2_HEVC_SPS_FLAG_PCM_ENABLED;
++use v4l2r::bindings::V4L2_HEVC_SPS_FLAG_PCM_LOOP_FILTER_DISABLED;
++use v4l2r::bindings::V4L2_HEVC_SPS_FLAG_SAMPLE_ADAPTIVE_OFFSET;
++use v4l2r::bindings::V4L2_HEVC_SPS_FLAG_SCALING_LIST_ENABLED;
++use v4l2r::bindings::V4L2_HEVC_SPS_FLAG_SEPARATE_COLOUR_PLANE;
++use v4l2r::bindings::V4L2_HEVC_SPS_FLAG_SPS_TEMPORAL_MVP_ENABLED;
++use v4l2r::bindings::V4L2_HEVC_SPS_FLAG_STRONG_INTRA_SMOOTHING_ENABLED;
++use v4l2r::controls::AsV4l2ControlSlice;
++
++use crate::codec::h265::parser::Pps;
++use crate::codec::h265::parser::ShortTermRefPicSet;
++use crate::codec::h265::parser::Sps;
++use crate::codec::h265::picture::PictureData;
++use crate::codec::h265::picture::Reference;
++
++/// 内核 6.18 才引入的动态数组控件，v4l2r 的绑定里没有。
++pub const V4L2_CID_STATELESS_HEVC_EXT_SPS_ST_RPS: u32 = V4L2_CID_CODEC_STATELESS_BASE + 408;
++pub const V4L2_CID_STATELESS_HEVC_EXT_SPS_LT_RPS: u32 = V4L2_CID_CODEC_STATELESS_BASE + 409;
++
++pub const V4L2_HEVC_EXT_SPS_LT_RPS_FLAG_USED_LT: u16 = 0x1;
++
++/// 与 `struct v4l2_ctrl_hevc_ext_sps_st_rps` 布局一致（内核 uAPI 6.18）。
++#[repr(C)]
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct V4l2CtrlHevcExtSpsStRps {
++    pub delta_idx_minus1: u8,
++    pub delta_rps_sign: u8,
++    pub num_negative_pics: u8,
++    pub num_positive_pics: u8,
++    pub used_by_curr_pic: u32,
++    pub use_delta_flag: u32,
++    pub abs_delta_rps_minus1: u16,
++    pub delta_poc_s0_minus1: [u16; 16],
++    pub delta_poc_s1_minus1: [u16; 16],
++    pub flags: u16,
++}
++
++/// 与 `struct v4l2_ctrl_hevc_ext_sps_lt_rps` 布局一致（内核 uAPI 6.18）。
++#[repr(C)]
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct V4l2CtrlHevcExtSpsLtRps {
++    pub lt_ref_pic_poc_lsb_sps: u16,
++    pub flags: u16,
++}
++
++impl From<&Sps> for v4l2_ctrl_hevc_sps {
++    fn from(sps: &Sps) -> Self {
++        // `sps_max_dec_pic_buffering_minus1` 等是按最高子层记录的，与
++        // Chromium 的 v4l2 delegate 保持一致，取 max_sub_layers_minus1 项。
++        let highest_tid = usize::from(sps.max_sub_layers_minus1);
++
++        let mut flags = 0u64;
++        if sps.separate_colour_plane_flag {
++            flags |= u64::from(V4L2_HEVC_SPS_FLAG_SEPARATE_COLOUR_PLANE);
++        }
++        if sps.scaling_list_enabled_flag {
++            flags |= u64::from(V4L2_HEVC_SPS_FLAG_SCALING_LIST_ENABLED);
++        }
++        if sps.amp_enabled_flag {
++            flags |= u64::from(V4L2_HEVC_SPS_FLAG_AMP_ENABLED);
++        }
++        if sps.sample_adaptive_offset_enabled_flag {
++            flags |= u64::from(V4L2_HEVC_SPS_FLAG_SAMPLE_ADAPTIVE_OFFSET);
++        }
++        if sps.pcm_enabled_flag {
++            flags |= u64::from(V4L2_HEVC_SPS_FLAG_PCM_ENABLED);
++        }
++        if sps.pcm_loop_filter_disabled_flag {
++            flags |= u64::from(V4L2_HEVC_SPS_FLAG_PCM_LOOP_FILTER_DISABLED);
++        }
++        if sps.long_term_ref_pics_present_flag {
++            flags |= u64::from(V4L2_HEVC_SPS_FLAG_LONG_TERM_REF_PICS_PRESENT);
++        }
++        if sps.temporal_mvp_enabled_flag {
++            flags |= u64::from(V4L2_HEVC_SPS_FLAG_SPS_TEMPORAL_MVP_ENABLED);
++        }
++        if sps.strong_intra_smoothing_enabled_flag {
++            flags |= u64::from(V4L2_HEVC_SPS_FLAG_STRONG_INTRA_SMOOTHING_ENABLED);
++        }
++
++        Self {
++            video_parameter_set_id: sps.video_parameter_set_id,
++            seq_parameter_set_id: sps.seq_parameter_set_id,
++            pic_width_in_luma_samples: sps.pic_width_in_luma_samples,
++            pic_height_in_luma_samples: sps.pic_height_in_luma_samples,
++            bit_depth_luma_minus8: sps.bit_depth_luma_minus8,
++            bit_depth_chroma_minus8: sps.bit_depth_chroma_minus8,
++            log2_max_pic_order_cnt_lsb_minus4: sps.log2_max_pic_order_cnt_lsb_minus4,
++            sps_max_dec_pic_buffering_minus1: sps.max_dec_pic_buffering_minus1[highest_tid],
++            sps_max_num_reorder_pics: sps.max_num_reorder_pics[highest_tid],
++            sps_max_latency_increase_plus1: sps.max_latency_increase_plus1[highest_tid],
++            log2_min_luma_coding_block_size_minus3: sps.log2_min_luma_coding_block_size_minus3,
++            log2_diff_max_min_luma_coding_block_size: sps.log2_diff_max_min_luma_coding_block_size,
++            log2_min_luma_transform_block_size_minus2: sps
++                .log2_min_luma_transform_block_size_minus2,
++            log2_diff_max_min_luma_transform_block_size: sps
++                .log2_diff_max_min_luma_transform_block_size,
++            max_transform_hierarchy_depth_inter: sps.max_transform_hierarchy_depth_inter,
++            max_transform_hierarchy_depth_intra: sps.max_transform_hierarchy_depth_intra,
++            pcm_sample_bit_depth_luma_minus1: sps.pcm_sample_bit_depth_luma_minus1,
++            pcm_sample_bit_depth_chroma_minus1: sps.pcm_sample_bit_depth_chroma_minus1,
++            log2_min_pcm_luma_coding_block_size_minus3: sps
++                .log2_min_pcm_luma_coding_block_size_minus3,
++            log2_diff_max_min_pcm_luma_coding_block_size: sps
++                .log2_diff_max_min_pcm_luma_coding_block_size,
++            num_short_term_ref_pic_sets: sps.num_short_term_ref_pic_sets,
++            num_long_term_ref_pics_sps: sps.num_long_term_ref_pics_sps,
++            chroma_format_idc: sps.chroma_format_idc,
++            sps_max_sub_layers_minus1: sps.max_sub_layers_minus1,
++            flags,
++            ..Default::default()
++        }
++    }
++}
++
++impl From<&Pps> for v4l2_ctrl_hevc_pps {
++    fn from(pps: &Pps) -> Self {
++        let mut flags = 0u64;
++        if pps.dependent_slice_segments_enabled_flag {
++            flags |= u64::from(V4L2_HEVC_PPS_FLAG_DEPENDENT_SLICE_SEGMENT_ENABLED);
++        }
++        if pps.output_flag_present_flag {
++            flags |= u64::from(V4L2_HEVC_PPS_FLAG_OUTPUT_FLAG_PRESENT);
++        }
++        if pps.sign_data_hiding_enabled_flag {
++            flags |= u64::from(V4L2_HEVC_PPS_FLAG_SIGN_DATA_HIDING_ENABLED);
++        }
++        if pps.cabac_init_present_flag {
++            flags |= u64::from(V4L2_HEVC_PPS_FLAG_CABAC_INIT_PRESENT);
++        }
++        if pps.constrained_intra_pred_flag {
++            flags |= u64::from(V4L2_HEVC_PPS_FLAG_CONSTRAINED_INTRA_PRED);
++        }
++        if pps.transform_skip_enabled_flag {
++            flags |= u64::from(V4L2_HEVC_PPS_FLAG_TRANSFORM_SKIP_ENABLED);
++        }
++        if pps.cu_qp_delta_enabled_flag {
++            flags |= u64::from(V4L2_HEVC_PPS_FLAG_CU_QP_DELTA_ENABLED);
++        }
++        if pps.slice_chroma_qp_offsets_present_flag {
++            flags |= u64::from(V4L2_HEVC_PPS_FLAG_PPS_SLICE_CHROMA_QP_OFFSETS_PRESENT);
++        }
++        if pps.weighted_pred_flag {
++            flags |= u64::from(V4L2_HEVC_PPS_FLAG_WEIGHTED_PRED);
++        }
++        if pps.weighted_bipred_flag {
++            flags |= u64::from(V4L2_HEVC_PPS_FLAG_WEIGHTED_BIPRED);
++        }
++        if pps.transquant_bypass_enabled_flag {
++            flags |= u64::from(V4L2_HEVC_PPS_FLAG_TRANSQUANT_BYPASS_ENABLED);
++        }
++        if pps.tiles_enabled_flag {
++            flags |= u64::from(V4L2_HEVC_PPS_FLAG_TILES_ENABLED);
++        }
++        if pps.entropy_coding_sync_enabled_flag {
++            flags |= u64::from(V4L2_HEVC_PPS_FLAG_ENTROPY_CODING_SYNC_ENABLED);
++        }
++        if pps.loop_filter_across_tiles_enabled_flag {
++            flags |= u64::from(V4L2_HEVC_PPS_FLAG_LOOP_FILTER_ACROSS_TILES_ENABLED);
++        }
++        if pps.loop_filter_across_slices_enabled_flag {
++            flags |= u64::from(V4L2_HEVC_PPS_FLAG_PPS_LOOP_FILTER_ACROSS_SLICES_ENABLED);
++        }
++        if pps.deblocking_filter_override_enabled_flag {
++            flags |= u64::from(V4L2_HEVC_PPS_FLAG_DEBLOCKING_FILTER_OVERRIDE_ENABLED);
++        }
++        if pps.deblocking_filter_disabled_flag {
++            flags |= u64::from(V4L2_HEVC_PPS_FLAG_PPS_DISABLE_DEBLOCKING_FILTER);
++        }
++        if pps.lists_modification_present_flag {
++            flags |= u64::from(V4L2_HEVC_PPS_FLAG_LISTS_MODIFICATION_PRESENT);
++        }
++        if pps.slice_segment_header_extension_present_flag {
++            flags |= u64::from(V4L2_HEVC_PPS_FLAG_SLICE_SEGMENT_HEADER_EXTENSION_PRESENT);
++        }
++        if pps.deblocking_filter_control_present_flag {
++            flags |= u64::from(V4L2_HEVC_PPS_FLAG_DEBLOCKING_FILTER_CONTROL_PRESENT);
++        }
++        if pps.uniform_spacing_flag {
++            flags |= u64::from(V4L2_HEVC_PPS_FLAG_UNIFORM_SPACING);
++        }
++
++        let mut column_width_minus1 = [0u8; 20];
++        let mut row_height_minus1 = [0u8; 22];
++        if pps.tiles_enabled_flag && !pps.uniform_spacing_flag {
++            for i in 0..=usize::from(pps.num_tile_columns_minus1) {
++                if i < column_width_minus1.len() && i < pps.column_width_minus1.len() {
++                    column_width_minus1[i] = pps.column_width_minus1[i] as u8;
++                }
++            }
++            for i in 0..=usize::from(pps.num_tile_rows_minus1) {
++                if i < row_height_minus1.len() && i < pps.row_height_minus1.len() {
++                    row_height_minus1[i] = pps.row_height_minus1[i] as u8;
++                }
++            }
++        }
++
++        Self {
++            pic_parameter_set_id: pps.pic_parameter_set_id,
++            num_extra_slice_header_bits: pps.num_extra_slice_header_bits,
++            num_ref_idx_l0_default_active_minus1: pps.num_ref_idx_l0_default_active_minus1,
++            num_ref_idx_l1_default_active_minus1: pps.num_ref_idx_l1_default_active_minus1,
++            init_qp_minus26: pps.init_qp_minus26,
++            diff_cu_qp_delta_depth: pps.diff_cu_qp_delta_depth,
++            pps_cb_qp_offset: pps.cb_qp_offset,
++            pps_cr_qp_offset: pps.cr_qp_offset,
++            num_tile_columns_minus1: pps.num_tile_columns_minus1,
++            num_tile_rows_minus1: pps.num_tile_rows_minus1,
++            column_width_minus1,
++            row_height_minus1,
++            pps_beta_offset_div2: pps.beta_offset_div2,
++            pps_tc_offset_div2: pps.tc_offset_div2,
++            log2_parallel_merge_level_minus2: pps.log2_parallel_merge_level_minus2,
++            flags,
++            ..Default::default()
++        }
++    }
++}
++
++pub fn build_scaling_matrix(sps: &Sps, pps: &Pps) -> v4l2_ctrl_hevc_scaling_matrix {
++    {
++        if !sps.scaling_list_enabled_flag {
++            return v4l2_ctrl_hevc_scaling_matrix::default();
++        }
++
++        let scaling =
++            if pps.scaling_list_data_present_flag { &pps.scaling_list } else { &sps.scaling_list };
++
++        let mut matrix = v4l2_ctrl_hevc_scaling_matrix {
++            scaling_list_4x4: scaling.scaling_list_4x4,
++            scaling_list_8x8: scaling.scaling_list_8x8,
++            scaling_list_16x16: scaling.scaling_list_16x16,
++            ..Default::default()
++        };
++
++        // 内核 uAPI 只保留 32x32 的 matrix 0 和 matrix 3。
++        matrix.scaling_list_32x32[0] = scaling.scaling_list_32x32[0];
++        matrix.scaling_list_32x32[1] = scaling.scaling_list_32x32[3];
++
++        for i in 0..6 {
++            matrix.scaling_list_dc_coef_16x16[i] =
++                (scaling.scaling_list_dc_coef_minus8_16x16[i] + 8).clamp(0, u8::MAX as i16) as u8;
++        }
++        for i in 0..2 {
++            matrix.scaling_list_dc_coef_32x32[i] =
++                (scaling.scaling_list_dc_coef_minus8_32x32[i * 3] + 8).clamp(0, u8::MAX as i16)
++                    as u8;
++        }
++
++        matrix
++    }
++}
++
++/// 把 parser 里已经展开的 `ShortTermRefPicSet` 转成内核的“显式 RPS”表示。
++///
++/// parser 的 `delta_poc_s0` 是负的累积值、`delta_poc_s1` 是正的累积值，而
++/// uAPI 的 `delta_poc_s*_minus1` 是逐项差值减一：
++///   delta_poc_s0[i] = delta_poc_s0[i-1] - (minus1[i] + 1)
++///   delta_poc_s1[i] = delta_poc_s1[i-1] + (minus1[i] + 1)
++fn build_st_rps(st: &ShortTermRefPicSet) -> V4l2CtrlHevcExtSpsStRps {
++    let mut out = V4l2CtrlHevcExtSpsStRps {
++        num_negative_pics: st.num_negative_pics,
++        num_positive_pics: st.num_positive_pics,
++        ..Default::default()
++    };
++
++    let mut prev = 0i32;
++    for i in 0..usize::from(st.num_negative_pics).min(16) {
++        let delta = st.delta_poc_s0[i];
++        out.delta_poc_s0_minus1[i] = (prev - delta - 1).max(0) as u16;
++        prev = delta;
++        if st.used_by_curr_pic_s0[i] {
++            out.used_by_curr_pic |= 1 << i;
++        }
++    }
++
++    prev = 0;
++    let offset = usize::from(out.num_negative_pics);
++    for i in 0..usize::from(st.num_positive_pics).min(16) {
++        let delta = st.delta_poc_s1[i];
++        out.delta_poc_s1_minus1[i] = (delta - prev - 1).max(0) as u16;
++        prev = delta;
++        if st.used_by_curr_pic_s1[i] {
++            out.used_by_curr_pic |= 1 << (offset + i);
++        }
++    }
++
++    out
++}
++
++/// 生成 `V4L2_CID_STATELESS_HEVC_EXT_SPS_ST_RPS` 的动态数组内容。
++pub fn build_ext_sps_st_rps(sps: &Sps) -> Vec<V4l2CtrlHevcExtSpsStRps> {
++    sps.short_term_ref_pic_set
++        .iter()
++        .take(usize::from(sps.num_short_term_ref_pic_sets))
++        .take(64)
++        .map(build_st_rps)
++        .collect()
++}
++
++/// 生成 `V4L2_CID_STATELESS_HEVC_EXT_SPS_LT_RPS` 的动态数组内容。
++pub fn build_ext_sps_lt_rps(sps: &Sps) -> Vec<V4l2CtrlHevcExtSpsLtRps> {
++    let count = usize::from(sps.num_long_term_ref_pics_sps).min(sps.lt_ref_pic_poc_lsb_sps.len());
++    (0..count)
++        .map(|i| V4l2CtrlHevcExtSpsLtRps {
++            lt_ref_pic_poc_lsb_sps: sps.lt_ref_pic_poc_lsb_sps[i] as u16,
++            flags: if sps.used_by_curr_pic_lt_sps_flag[i] {
++                V4L2_HEVC_EXT_SPS_LT_RPS_FLAG_USED_LT
++            } else {
++                0
++            },
++        })
++        .collect()
++}
++
++/// 一条 DPB 记录的中间表示。
++pub struct HevcDpbEntry {
++    pub timestamp_ns: u64,
++    pub pic_order_cnt: i32,
++    pub long_term: bool,
++}
++
++#[derive(Default)]
++pub struct V4l2CtrlHevcDecodeParams {
++    handle: v4l2_ctrl_hevc_decode_params,
++}
++
++impl V4l2CtrlHevcDecodeParams {
++    pub fn new() -> Self {
++        Default::default()
++    }
++
++    pub fn set_picture_data(
++        &mut self,
++        picture_data: &PictureData,
++        st_rps_bits: u32,
++        num_delta_pocs_of_ref_rps_idx: u8,
++    ) -> &mut Self {
++        self.handle.pic_order_cnt_val = picture_data.pic_order_cnt_val;
++        self.handle.short_term_ref_pic_set_size = st_rps_bits as u16;
++        self.handle.long_term_ref_pic_set_size = 0;
++        self.handle.num_delta_pocs_of_ref_rps_idx = num_delta_pocs_of_ref_rps_idx;
++
++        if picture_data.nalu_type.is_irap() {
++            self.handle.flags |= u64::from(V4L2_HEVC_DECODE_PARAM_FLAG_IRAP_PIC);
++        }
++        if picture_data.nalu_type.is_idr() {
++            self.handle.flags |= u64::from(V4L2_HEVC_DECODE_PARAM_FLAG_IDR_PIC);
++        }
++        if picture_data.no_output_of_prior_pics_flag {
++            self.handle.flags |= u64::from(V4L2_HEVC_DECODE_PARAM_FLAG_NO_OUTPUT_OF_PRIOR);
++        }
++
++        self
++    }
++
++    /// 填 `dpb[]`，返回每条记录在数组中的下标（与传入顺序一致）。
++    pub fn set_dpb_entries(&mut self, entries: &[HevcDpbEntry]) -> &mut Self {
++        self.handle.dpb = [v4l2_hevc_dpb_entry::default(); 16];
++        let count = entries.len().min(16);
++        for (i, entry) in entries.iter().take(count).enumerate() {
++            self.handle.dpb[i] = v4l2_hevc_dpb_entry {
++                timestamp: entry.timestamp_ns,
++                flags: if entry.long_term {
++                    V4L2_HEVC_DPB_ENTRY_LONG_TERM_REFERENCE as u8
++                } else {
++                    0
++                },
++                field_pic: V4L2_HEVC_SEI_PIC_STRUCT_FRAME as u8,
++                pic_order_cnt_val: entry.pic_order_cnt,
++                ..Default::default()
++            };
++        }
++        self.handle.num_active_dpb_entries = count as u8;
++        self
++    }
++
++    pub fn set_rps_indices(
++        &mut self,
++        st_curr_before: &[u8],
++        st_curr_after: &[u8],
++        lt_curr: &[u8],
++    ) -> &mut Self {
++        self.handle.poc_st_curr_before = [0xff; 16];
++        self.handle.poc_st_curr_after = [0xff; 16];
++        self.handle.poc_lt_curr = [0xff; 16];
++
++        for (dst, src) in
++            self.handle.poc_st_curr_before.iter_mut().zip(st_curr_before.iter().take(16))
++        {
++            *dst = *src;
++        }
++        for (dst, src) in
++            self.handle.poc_st_curr_after.iter_mut().zip(st_curr_after.iter().take(16))
++        {
++            *dst = *src;
++        }
++        for (dst, src) in self.handle.poc_lt_curr.iter_mut().zip(lt_curr.iter().take(16)) {
++            *dst = *src;
++        }
++
++        self.handle.num_poc_st_curr_before = st_curr_before.len().min(16) as u8;
++        self.handle.num_poc_st_curr_after = st_curr_after.len().min(16) as u8;
++        self.handle.num_poc_lt_curr = lt_curr.len().min(16) as u8;
++        self
++    }
++}
++
++impl From<&V4l2CtrlHevcDecodeParams> for v4l2_ctrl_hevc_decode_params {
++    fn from(params: &V4l2CtrlHevcDecodeParams) -> Self {
++        params.handle
++    }
++}
++
++/// 与驱动 `rkvdec.c` 中 `.cfg.dims` 一致。
++const ST_RPS_ELEMS: usize = 64;
++const LT_RPS_ELEMS: usize = 32;
++
++/// 一帧 HEVC 需要提交的整组 request 控制。
++///
++/// `v4l2_ext_control` 通过裸指针引用 payload，所以 payload 的所有权放在
++/// `_payloads` 里，保证指针在 ioctl 期间有效。
++pub struct HevcControls {
++    controls: Vec<v4l2_ext_control>,
++    _payloads: Vec<Box<dyn Any>>,
++}
++
++impl HevcControls {
++    pub fn new(
++        sps: &Sps,
++        pps: &Pps,
++        scaling_matrix: v4l2_ctrl_hevc_scaling_matrix,
++        decode_params: v4l2_ctrl_hevc_decode_params,
++        st_rps: Vec<V4l2CtrlHevcExtSpsStRps>,
++        lt_rps: Vec<V4l2CtrlHevcExtSpsLtRps>,
++    ) -> Self {
++        let mut payloads: Vec<Box<dyn Any>> = Vec::new();
++        let mut controls: Vec<v4l2_ext_control> = Vec::new();
++
++        let sps = Box::new(v4l2_ctrl_hevc_sps::from(sps));
++        controls.push(v4l2_ext_control {
++            id: V4L2_CID_STATELESS_HEVC_SPS,
++            size: std::mem::size_of::<v4l2_ctrl_hevc_sps>() as u32,
++            __bindgen_anon_1: v4l2_ext_control__bindgen_ty_1 {
++                p_hevc_sps: &*sps as *const _ as *mut _,
++            },
++            ..Default::default()
++        });
++        payloads.push(sps);
++
++        let pps = Box::new(v4l2_ctrl_hevc_pps::from(pps));
++        controls.push(v4l2_ext_control {
++            id: V4L2_CID_STATELESS_HEVC_PPS,
++            size: std::mem::size_of::<v4l2_ctrl_hevc_pps>() as u32,
++            __bindgen_anon_1: v4l2_ext_control__bindgen_ty_1 {
++                p_hevc_pps: &*pps as *const _ as *mut _,
++            },
++            ..Default::default()
++        });
++        payloads.push(pps);
++
++        let scaling_matrix = Box::new(scaling_matrix);
++        controls.push(v4l2_ext_control {
++            id: V4L2_CID_STATELESS_HEVC_SCALING_MATRIX,
++            size: std::mem::size_of::<v4l2_ctrl_hevc_scaling_matrix>() as u32,
++            __bindgen_anon_1: v4l2_ext_control__bindgen_ty_1 {
++                p_hevc_scaling_matrix: &*scaling_matrix as *const _ as *mut _,
++            },
++            ..Default::default()
++        });
++        payloads.push(scaling_matrix);
++
++        let decode_params = Box::new(decode_params);
++        controls.push(v4l2_ext_control {
++            id: V4L2_CID_STATELESS_HEVC_DECODE_PARAMS,
++            size: std::mem::size_of::<v4l2_ctrl_hevc_decode_params>() as u32,
++            __bindgen_anon_1: v4l2_ext_control__bindgen_ty_1 {
++                p_hevc_decode_params: &*decode_params as *const _ as *mut _,
++            },
++            ..Default::default()
++        });
++        payloads.push(decode_params);
++
++        // Frame based + Annex-B start codes：与 rkvdec 的
++        // vdpu38x_hevc_ctrl_descs 声明一致。
++        controls.push(v4l2_ext_control {
++            id: V4L2_CID_STATELESS_HEVC_DECODE_MODE,
++            size: 0,
++            __bindgen_anon_1: v4l2_ext_control__bindgen_ty_1 {
++                value: V4L2_STATELESS_HEVC_DECODE_MODE_FRAME_BASED as i32,
++            },
++            ..Default::default()
++        });
++        controls.push(v4l2_ext_control {
++            id: V4L2_CID_STATELESS_HEVC_START_CODE,
++            size: 0,
++            __bindgen_anon_1: v4l2_ext_control__bindgen_ty_1 {
++                value: V4L2_STATELESS_HEVC_START_CODE_ANNEX_B as i32,
++            },
++            ..Default::default()
++        });
++
++        // 内核把这两个控件注册成固定长度数组（rkvdec.c 的
++        // .cfg.dims = { 64 } / { 32 }，没有 DYNAMIC_ARRAY 标志），
++        // v4l2_ctrl_request_setup() 的 req_to_new() 会要求 request 里的
++        // 元素个数与控件数组长度完全一致，否则整份 request 返回 -ENOMEM，
++        // SPS/PPS/decode_params 全部丢失。所以这里补零到固定长度。
++        if !st_rps.is_empty() {
++            let mut st_rps = st_rps;
++            st_rps.resize(ST_RPS_ELEMS, Default::default());
++            // 用 Box<Vec<T>> 保活：Vec 的缓冲区在堆上，移动 Vec 本身不会
++            // 改变 as_ptr() 的地址，所以指针在 ioctl 期间始终有效。
++            let st_rps = Box::new(st_rps);
++            controls.push(v4l2_ext_control {
++                id: V4L2_CID_STATELESS_HEVC_EXT_SPS_ST_RPS,
++                size: (std::mem::size_of::<V4l2CtrlHevcExtSpsStRps>() * st_rps.len()) as u32,
++                __bindgen_anon_1: v4l2_ext_control__bindgen_ty_1 {
++                    p_u8: st_rps.as_ptr() as *mut u8,
++                },
++                ..Default::default()
++            });
++            payloads.push(st_rps);
++        }
++
++        if !lt_rps.is_empty() {
++            let mut lt_rps = lt_rps;
++            lt_rps.resize(LT_RPS_ELEMS, Default::default());
++            let lt_rps = Box::new(lt_rps);
++            controls.push(v4l2_ext_control {
++                id: V4L2_CID_STATELESS_HEVC_EXT_SPS_LT_RPS,
++                size: (std::mem::size_of::<V4l2CtrlHevcExtSpsLtRps>() * lt_rps.len()) as u32,
++                __bindgen_anon_1: v4l2_ext_control__bindgen_ty_1 {
++                    p_u8: lt_rps.as_ptr() as *mut u8,
++                },
++                ..Default::default()
++            });
++            payloads.push(lt_rps);
++        }
++
++        Self { controls, _payloads: payloads }
++    }
++}
++
++impl AsV4l2ControlSlice for &mut HevcControls {
++    fn as_v4l2_control_slice(&mut self) -> &mut [v4l2_ext_control] {
++        &mut self.controls
++    }
++}
++
++/// 判断一个 parser 参考图片是否属于长参考。
++pub fn is_long_term(reference: &Reference) -> bool {
++    matches!(reference, Reference::LongTerm)
++}
+diff --git a/src/device/v4l2/stateless/device.rs b/src/device/v4l2/stateless/device.rs
+index b757b89..8af3081 100644
+--- a/src/device/v4l2/stateless/device.rs
++++ b/src/device/v4l2/stateless/device.rs
+@@ -106,12 +106,25 @@ impl<V: VideoFrame> DeviceHandle<V> {
+             match self.capture_queue.dequeue_buffer() {
+                 Ok(Some(buffer)) => {
+                     let timestamp = buffer.timestamp();
+-                    let request = self.requests.remove(&timestamp).unwrap();
+-                    match request.upgrade().unwrap().as_ref().try_borrow_mut() {
+-                        Ok(mut request) => {
+-                            request.associate_dequeued_buffer(buffer);
++                    // 该 buffer 可能属于上一个序列（flush / reset / 动态分辨率
++                    // 切换后残留），此时 requests 里已经没有对应项。原来直接
++                    // unwrap() 会在长时间播放时 panic：
++                    //   called `Option::unwrap()` on a `None` value
++                    // 找不到就丢弃（buffer 已 dequeue，会被回收）。
++                    match self.requests.remove(&timestamp) {
++                        Some(request) => {
++                            if let Some(request) = request.upgrade() {
++                                if let Ok(mut request) = request.as_ref().try_borrow_mut() {
++                                    request.associate_dequeued_buffer(buffer);
++                                }
++                            }
++                        }
++                        None => {
++                            log::warn!(
++                                "capture buffer timestamp {} has no request; dropping",
++                                timestamp
++                            );
+                         }
+-                        _ => (),
+                     }
+                     continue;
+                 }
+@@ -126,15 +139,15 @@ impl<V: VideoFrame> DeviceHandle<V> {
+             match self.capture_queue.dequeue_buffer() {
+                 Ok(Some(buffer)) => {
+                     let dequeued_timestamp = buffer.timestamp();
+-                    let request = self.requests.remove(&dequeued_timestamp).unwrap();
++                    let request = self.requests.remove(&dequeued_timestamp);
+                     if dequeued_timestamp == timestamp {
+                         return buffer;
+-                    } else {
+-                        match request.upgrade().unwrap().as_ref().try_borrow_mut() {
+-                            Ok(mut request) => {
++                    }
++                    if let Some(request) = request {
++                        if let Some(request) = request.upgrade() {
++                            if let Ok(mut request) = request.as_ref().try_borrow_mut() {
+                                 request.associate_dequeued_buffer(buffer);
+                             }
+-                            _ => (),
+                         }
+                     }
+                 }
+@@ -167,9 +180,10 @@ impl<V: VideoFrame> V4l2Device<V> {
+         format: Fourcc,
+         coded_size: Resolution,
+         num_buffers: u32,
++        capture_format: Option<(Fourcc, Resolution)>,
+     ) -> Result<(), anyhow::Error> {
+         self.handle.borrow_mut().output_queue.initialize(format, coded_size)?;
+-        self.handle.borrow_mut().capture_queue.initialize(num_buffers)?;
++        self.handle.borrow_mut().capture_queue.initialize(num_buffers, capture_format)?;
+         Ok(())
+     }
+     pub fn alloc_request(
+@@ -177,6 +191,13 @@ impl<V: VideoFrame> V4l2Device<V> {
+         timestamp: u64,
+         frame: V,
+     ) -> Result<Rc<RefCell<V4l2Request<V>>>, DecodeError> {
++        // 先把已经完成的 capture buffer 回收掉，再判断空闲数量。
++        // num_free_buffers() 只统计“已归还”的缓冲，已解码完成但还没
++        // dequeue 的不算；如果不先回收就直接返回 NotEnoughOutputBuffers，
++        // 上层会回去等 epoll，而这里永远不会再 dequeue，形成死锁。
++        // HEVC 的 B 帧重排会让 DPB 中的参考帧长期占用多个缓冲，很容易
++        // 踩到这条路径（H.264 的 DPB 小，之前没有暴露）。
++        self.handle.borrow_mut().try_dequeue_capture_buffers();
+         if self.handle.borrow().capture_queue.num_free_buffers() == 0 {
+             return Err(DecodeError::NotEnoughOutputBuffers(0));
+         }
+@@ -194,8 +215,6 @@ impl<V: VideoFrame> V4l2Device<V> {
+             }
+             Err(error) => return Err(error),
+         };
+-        self.handle.borrow_mut().try_dequeue_capture_buffers();
+-
+         let request = Rc::new(RefCell::new(V4l2Request::new(
+             self.clone(),
+             timestamp,
+diff --git a/src/device/v4l2/stateless/queue.rs b/src/device/v4l2/stateless/queue.rs
+index f8b5b4c..335968f 100644
+--- a/src/device/v4l2/stateless/queue.rs
++++ b/src/device/v4l2/stateless/queue.rs
+@@ -215,7 +215,10 @@ impl V4l2OutputBuffer {
+         match handle {
+             V4l2OutputQueueHandle::Streaming(_) => {
+                 self.handle
+-                    .set_timestamp(TimeVal::new(/* FIXME: sec */ 0, timestamp as i64))
++                    .set_timestamp(TimeVal::new(
++                        (timestamp / 1_000_000) as i64,
++                        (timestamp % 1_000_000) as i64,
++                    ))
+                     .set_request(request_fd)
+                     .queue(&[self.length])?;
+                 Ok(())
+@@ -338,7 +341,10 @@ impl<V: VideoFrame> V4l2CaptureBuffer<V> {
+         Self { frame, handle }
+     }
+     pub fn timestamp(&self) -> u64 {
+-        self.handle.data.timestamp().tv_usec as u64
++        // 不能只取 tv_usec：播放超过 1 秒后 tv_sec 非 0，只取微秒会回绕，
++        // 与请求的 timestamp 对不上（会导致 buffer 被丢弃、sync 超时）。
++        let ts = self.handle.data.timestamp();
++        (ts.tv_sec as u64) * 1_000_000 + ts.tv_usec as u64
+     }
+     // TODO enable once upstream v4l2r has rolled
+     //    pub fn has_error(&self) -> bool {
+@@ -382,12 +388,27 @@ impl<V: VideoFrame> V4l2CaptureQueue<V> {
+         ret
+     }
+ 
+-    pub fn initialize(&mut self, requested_num_buffers: u32) -> Result<&mut Self, QueueError> {
++    pub fn initialize(
++        &mut self,
++        requested_num_buffers: u32,
++        requested_format: Option<(Fourcc, Resolution)>,
++    ) -> Result<&mut Self, QueueError> {
+         // +2 due to HCMP1_HHI_A.h264 needing more
+         let requested_num_buffers = requested_num_buffers + 2;
+ 
+         self.handle.replace(match self.handle.take() {
+-            V4l2CaptureQueueHandle::Init(handle) => {
++            V4l2CaptureQueueHandle::Init(mut handle) => {
++                if let Some((fourcc, resolution)) = requested_format {
++                    // HEVC Main10 需要在 STREAMON 之前把 CAPTURE 格式
++                    // 设成 NV15：STREAMON 时驱动还没看到 SPS，默认会
++                    // 按 NV12 分配，之后无法再改（队列已 streaming）。
++                    let (width, height) = resolution.into();
++                    handle
++                        .change_format()?
++                        .set_size(width as usize, height as usize)
++                        .set_pixelformat(fourcc)
++                        .apply::<v4l2_format>()?;
++                }
+                 // TODO: check if decoded format is supported.
+                 self.format = handle.get_format()?;
+                 // TODO: handle 10 bit format negotiation.
+diff --git a/src/video_frame/v4l2_mmap_video_frame.rs b/src/video_frame/v4l2_mmap_video_frame.rs
+index f8d348e..21819e9 100644
+--- a/src/video_frame/v4l2_mmap_video_frame.rs
++++ b/src/video_frame/v4l2_mmap_video_frame.rs
+@@ -124,7 +124,13 @@ impl VideoFrame for V4l2MmapVideoFrame {
+     type NativeHandle = MmapHandle;
+ 
+     fn fourcc(&self) -> Fourcc {
+-        self.fourcc.clone()
++        // 帧的实际格式以驱动 capture 队列为准：HEVC Main10 时驱动输出
++        // NV15，而帧池创建时只知道 8bit 的 NV12。queue_format 在
++        // process_dqbuf() 里设置。
++        match &self.queue_format {
++            Some(format) => Fourcc::from(format.pixelformat),
++            None => self.fourcc,
++        }
+     }
+ 
+     fn resolution(&self) -> Resolution {

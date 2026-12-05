@@ -5,6 +5,13 @@
 # 平台已把 /dev/video[0-9]* 标为 video_device，这里只补权限。
 /dev/video*   0660   system   camera
 
+# V4L2 media controller 节点
+#
+# cros-codecs 的 V4l2Device 会同时打开 /dev/videoX 与 /dev/mediaX（查询
+# request API / media topology）。内核默认建出来是 0600 root root，
+# mediacodec 打不开，组件会以 "rkvdec_create failed" 结束。
+/dev/media*   0660   system   camera
+
 # OP-TEE 设备节点
 #
 # optee 驱动注册两个 misc 设备：/dev/tee0（普通世界客户端，如 KeyMint HAL）
@@ -28,3 +35,7 @@
 # 不到 ttyBT0，节点就保持默认的 0600 root root。这里必须用 '/dev/ttyBT*'。
 /dev/ttyBT*          0660   bluetooth   bluetooth
 /dev/rfkill          0660   bluetooth   bluetooth
+
+# Codec2 解码用的 CMA dma-buf heap（见内核 fragment 的 DMABUF_HEAPS_CMA）。
+# 与 AOSP 的 /dev/dma_heap/system 一样只读打开，靠 ALLOC ioctl 取 fd。
+/dev/dma_heap/default_cma_region 0444 system system

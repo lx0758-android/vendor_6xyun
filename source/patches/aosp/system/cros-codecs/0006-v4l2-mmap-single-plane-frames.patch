@@ -1,0 +1,225 @@
+From: 6xyun <6xyun@localhost>
+Subject: [PATCH] video_frame: 支持单平面（contiguous）MMAP 帧
+
+主线 stateless rkvdec 的 CAPTURE 格式与 ChromeOS 下游驱动不同：NV12 只有
+**一个** mplane plane，Y、UV、以及附加的 colmv 连续排在 plane0 里。
+
+驱动侧依据（kernel-6.18 .../rkvdec/rkvdec.c:101）：
+
+    static void rkvdec_fill_decoded_pixfmt(...)
+    {
+        v4l2_fill_pixfmt_mp(pix_mp, pix_mp->pixelformat, pix_mp->width, pix_mp->height);
+        ctx->colmv_offset = pix_mp->plane_fmt[0].sizeimage;
+        pix_mp->plane_fmt[0].sizeimage += variant->ops->colmv_size(...);
+    }
+
+设备实测（strace，1080p H.264）：
+
+    VIDIOC_G_FMT CAPTURE {width=1920, height=1088, pixelformat=NV12,
+                          plane_fmt=[{sizeimage=4177920, bytesperline=1920}],
+                          num_planes=1}
+    Y   = 1920*1088        = 2088960
+    UV  = 1920*1088/2      = 1044480
+    colmv = (1920/16)*(1088/16)*128 = 1044480
+    合计 = 4177920  ✓
+
+之前的表现是 “failed to queue buffer.”，而且 strace 里根本没有 VIDIOC_QBUF：
+v4l2r 在发 ioctl 之前就做了平面数校验（qbuf.rs:197），
+
+    handles.len() != num_expected_planes()   // 2 != 1
+
+因为 `V4l2VideoFrame::len()` 直接返回逻辑分量数（NV12 = 2），而队列格式是
+1 个平面。于是 NumPlanesMismatch 被 cros-codecs 的 From 实现吞成
+QueueError::BufferQueue。上游的 V4l2MmapVideoFrame 也只支持双平面布局
+（`new()` 里对 contiguous 格式直接 `todo!()`），注释里写着
+“This will not work for single planar video formats such as NV12.”。
+
+改动：
+
+1. `V4l2VideoFrame::len()` 返回驱动侧 plane 数：`is_contiguous()` 为真时取 1。
+   注意 VideoFrame::is_contiguous() 的文档本来就写明 NV12 是 contiguous
+   （src/video_frame.rs:92 的注释），只是之前没人走到这条路径。
+2. `V4l2MmapVideoFrame::new()` 去掉对 contiguous 的 `todo!()`。
+3. `map_helper()` 记下 plane0 里 Y/UV 的分界：用 queue_format 的
+   bytesperline × height 与 /2 计算，**不能**按 plane 长度一半切，因为 UV
+   后面还跟着 colmv。
+4. `get_plane_size()` / `get_plane_pitch()` 在单平面布局下仍按 Y/UV 两个
+   逻辑分量返回，供 image_processing / ccdec 使用。
+5. 双平面（MM21/NM12）路径行为不变，ChromeOS 下游驱动不受影响。
+
+验证：
+  m ccdec_vendor
+  LD_LIBRARY_PATH=/data/local/tmp/ccdec/lib ./ccdec_vendor \
+      --input-format h264 --output /data/local/tmp/out.yuv sample_1080p.264
+  预期 out.yuv = 1920*1080*1.5*150 = 466560000
+
+---
+diff --git a/src/video_frame.rs b/src/video_frame.rs
+index 2cd8a2b..548b94f 100644
+--- a/src/video_frame.rs
++++ b/src/video_frame.rs
+@@ -295,7 +295,21 @@ impl<V: VideoFrame> BufferHandles for V4l2VideoFrame<V> {
+     type SupportedMemoryType = MemoryType;
+ 
+     fn len(&self) -> usize {
+-        self.0.num_planes()
++        // 返回**驱动侧**的 plane 数，而不是逻辑分量数。
++        //
++        // 半平面格式在不同驱动上的暴露方式不一样：ChromeOS 下游 rkvdec 把
++        // MM21/NM12 拆成两个 mplane plane（is_contiguous() == false），而主线
++        // stateless rkvdec 的 NV12 是单平面（is_contiguous() == true），
++        // Y、UV 以及附加的 colmv 连续排在一个 plane 里：
++        //   rkvdec.c: rkvdec_fill_decoded_pixfmt() → v4l2_fill_pixfmt_mp()
++        //   → num_planes=1, bytesperline=width, sizeimage=width*height*1.5 + colmv
++        // v4l2r 的 QBUF 会先用这个值与队列格式的 plane 数比对，不一致就在用户态
++        // 直接返回 NumPlanesMismatch，ioctl 根本发不出去。
++        if self.0.is_contiguous() {
++            1
++        } else {
++            self.0.num_planes()
++        }
+     }
+ 
+     fn fill_v4l2_plane(&self, index: usize, plane: &mut v4l2_plane) {
+diff --git a/src/video_frame/v4l2_mmap_video_frame.rs b/src/video_frame/v4l2_mmap_video_frame.rs
+index 2093bfb..f8d348e 100644
+--- a/src/video_frame/v4l2_mmap_video_frame.rs
++++ b/src/video_frame/v4l2_mmap_video_frame.rs
+@@ -23,11 +23,23 @@ use v4l2r::Format;
+ 
+ pub struct V4l2MmapMapping {
+     planes: Vec<PlaneMapping>,
++    /// 单平面（contiguous）布局下 plane0 里 Y / UV 的长度。
++    ///
++    /// 主线 stateless rkvdec 的 NV12 是 `Y | UV | colmv` 连续排在一个 plane 里
++    /// （见驱动 `rkvdec_fill_decoded_pixfmt()`），不能按长度对半分，因为
++    /// UV 后面还跟着运动矢量区。
++    contiguous_split: Option<(usize, usize)>,
+ }
+ 
+ impl<'a> ReadMapping<'a> for V4l2MmapMapping {
+     fn get(&self) -> Vec<&[u8]> {
+-        self.planes.iter().map(|x| &*x.data).collect()
++        match self.contiguous_split {
++            Some((y_size, uv_size)) => {
++                let plane: &[u8] = &*self.planes[0].data;
++                vec![&plane[..y_size], &plane[y_size..y_size + uv_size]]
++            }
++            None => self.planes.iter().map(|x| &*x.data).collect(),
++        }
+     }
+ }
+ 
+@@ -59,38 +71,52 @@ impl Debug for V4l2MmapVideoFrame {
+ 
+ impl V4l2MmapVideoFrame {
+     pub fn new(fourcc: Fourcc, resolution: Resolution) -> Self {
+-        let ret = V4l2MmapVideoFrame {
++        // 单平面（contiguous）格式同样支持：驱动侧只有一个 mplane plane，
++        // 逻辑上的 Y / UV 由 map_helper() 按 queue_format 的
++        // bytesperline/height 切分出来。
++        V4l2MmapVideoFrame {
+             fourcc: fourcc,
+             resolution: resolution,
+             handle: MmapHandle {},
+             device: None,
+             queue_format: None,
+             buffer: None,
+-        };
+-
+-        if ret.is_contiguous() {
+-            todo!("Contiguous formats are not currently supported for MMAP!");
+         }
+-
+-        ret
+     }
+ 
+     fn map_helper(&self) -> Result<V4l2MmapMapping, String> {
+         let device = self.device.as_ref().ok_or("No V4L2 device!".to_string())?;
+         // SAFETY: The unsafe block is just because we're accessing a union, which is guaranteed
+         // to be initialized in this circumstance because the handle is of type MmapHandle.
+-        // TODO: This will not work for single planar video formats such as NV12.
+-        Ok(V4l2MmapMapping {
+-            planes: self
+-                .buffer
+-                .as_ref()
+-                .ok_or("No V4L2 buffer!")?
+-                .as_v4l2_planes()
+-                .iter()
+-                .map(|x| unsafe { mmap(device, x.m.mem_offset, x.length) })
+-                .collect::<Result<Vec<_>, _>>()
+-                .map_err(|err| format!("Error mmap'ing buffer {err}"))?,
+-        })
++        let planes = self
++            .buffer
++            .as_ref()
++            .ok_or("No V4L2 buffer!")?
++            .as_v4l2_planes()
++            .iter()
++            .map(|x| unsafe { mmap(device, x.m.mem_offset, x.length) })
++            .collect::<Result<Vec<_>, _>>()
++            .map_err(|err| format!("Error mmap'ing buffer {err}"))?;
++
++        let contiguous_split = if self.is_contiguous() {
++            let format = self.queue_format.as_ref().ok_or("No queue format!".to_string())?;
++            let bytesperline = format.plane_fmt[0].bytesperline as usize;
++            let height = format.height as usize;
++            let y_size = bytesperline * height;
++            let uv_size = bytesperline * height / 2;
++            if planes[0].data.len() < y_size + uv_size {
++                return Err(format!(
++                    "Contiguous plane too small: {} < {}",
++                    planes[0].data.len(),
++                    y_size + uv_size
++                ));
++            }
++            Some((y_size, uv_size))
++        } else {
++            None
++        };
++
++        Ok(V4l2MmapMapping { planes: planes, contiguous_split: contiguous_split })
+     }
+ }
+ 
+@@ -107,7 +133,21 @@ impl VideoFrame for V4l2MmapVideoFrame {
+ 
+     fn get_plane_size(&self) -> Vec<usize> {
+         match self.buffer.as_ref() {
+-            Some(buffer) => buffer.as_v4l2_planes().iter().map(|x| x.length as usize).collect(),
++            Some(buffer) => {
++                let device_sizes: Vec<usize> =
++                    buffer.as_v4l2_planes().iter().map(|x| x.length as usize).collect();
++                // 单平面布局：逻辑上仍按 Y / UV 两个分量返回尺寸，
++                // 但要用驱动格式的 bytesperline/height 切，不能用 plane 长度
++                // （plane 里 UV 后面还跟着 colmv）。
++                if self.is_contiguous() {
++                    if let Some(format) = self.queue_format.as_ref() {
++                        let bytesperline = format.plane_fmt[0].bytesperline as usize;
++                        let height = format.height as usize;
++                        return vec![bytesperline * height, bytesperline * height / 2];
++                    }
++                }
++                device_sizes
++            }
+             None => {
+                 let mut plane_size: Vec<usize> = vec![];
+                 let vertical_subsampling = self.get_vertical_subsampling();
+@@ -129,7 +169,16 @@ impl VideoFrame for V4l2MmapVideoFrame {
+ 
+     fn get_plane_pitch(&self) -> Vec<usize> {
+         match self.queue_format.as_ref() {
+-            Some(format) => format.plane_fmt.iter().map(|x| x.bytesperline as usize).collect(),
++            Some(format) => {
++                let mut pitches: Vec<usize> =
++                    format.plane_fmt.iter().map(|x| x.bytesperline as usize).collect();
++                // 单平面布局下逻辑上仍然是 Y / UV 两个分量，行距相同。
++                if self.is_contiguous() && pitches.len() == 1 {
++                    let bytesperline = pitches[0];
++                    pitches.push(bytesperline);
++                }
++                pitches
++            }
+             None => zip(self.get_bytes_per_element(), self.get_horizontal_subsampling())
+                 .map(|x| align_up(self.resolution.width as usize, x.1) / x.1 * x.0)
+                 .collect(),

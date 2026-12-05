@@ -1,0 +1,25 @@
+diff --git a/drivers/media/platform/rockchip/rga/rga-buf.c b/drivers/media/platform/rockchip/rga/rga-buf.c
+index bb575873f2b2..691fbacd7246 100644
+--- a/drivers/media/platform/rockchip/rga/rga-buf.c
++++ b/drivers/media/platform/rockchip/rga/rga-buf.c
+@@ -151,8 +158,18 @@ static int rga_buf_prepare(struct vb2_buffer *vb)
+ 		offsets[i] = get_plane_offset(f, i);
+ 
+ 	rbuf->offset.y_off = offsets[0];
+-	rbuf->offset.u_off = offsets[1];
+-	rbuf->offset.v_off = offsets[2];
++	if (f->fmt->fourcc == V4L2_PIX_FMT_YVU420 && info->mem_planes == 1) {
++		/*
++		 * V4L2 YVU420 stores the chroma planes in Cr, Cb order, i.e.
++		 * plane 1 is Cr and plane 2 is Cb. The hardware register model
++		 * names them u_off/v_off, so swap for this format.
++		 */
++		rbuf->offset.u_off = offsets[2];
++		rbuf->offset.v_off = offsets[1];
++	} else {
++		rbuf->offset.u_off = offsets[1];
++		rbuf->offset.v_off = offsets[2];
++	}
+ 
+ 	return 0;
+ }

@@ -1,0 +1,62 @@
+From: 6xyun <6xyun@localhost>
+Subject: [PATCH] device/v4l2: 出队时拒绝带 ERROR 标志的 CAPTURE 缓冲
+
+主线 rkvdec 在解码失败时会静默返回缓冲：`vdpu381_irq_handler()` 只要
+`VDPU381_STA_INT_DEC_RDY_STA`（BIT(2)）没置位，就把状态设成
+`VB2_BUF_STATE_ERROR` 交给 vb2，既不打日志也不返回错误：
+
+    status = readl(rkvdec->regs + VDPU381_REG_STA_INT);
+    if (status & VDPU381_STA_INT_DEC_RDY_STA)
+        state = VB2_BUF_STATE_DONE;
+    else
+        state = VB2_BUF_STATE_ERROR;
+
+用户态这边 `dequeue_buffer()` 只留了个 TODO，不看 flag：
+
+    // TODO handle buffer dequeuing successfully, but having an error
+    // buffer.data.has_error();
+
+结果就是：解码一帧都没成功，ccdec 却拿到 150 个“帧”，内容是未初始化的
+DMA 内存（实测亮度 avg=0.02、min=0、max=130），帧数、尺寸全对，日志一片干净，
+只有和软解比对才发现 PSNR 5 dB。
+
+现在把 ERROR 标志当成解码错误上报（新增 QueueError::BufferError），
+让问题在第一次出队时就暴露成 “Unrecoverable decoding error!”。
+
+验证：
+  RUST_LOG=debug ./ccdec_vendor --input-format h264 --output /dev/null sample_1080p.264
+  解码失败时应立即看到 “capture buffer N dequeued with the ERROR flag set”
+
+---
+--- a/src/device/v4l2/stateless/queue.rs
++++ b/src/device/v4l2/stateless/queue.rs
+@@ -88,6 +88,8 @@
+     State,
+     #[error("no buffer to dequeue.")]
+     BufferDequeue,
++    #[error("capture buffer dequeued with the error flag set.")]
++    BufferError,
+     #[error("failed to queue buffer.")]
+     BufferQueue,
+     #[error("requested {0} buffers, only {1} allocated")]
+@@ -414,8 +416,18 @@
+             V4l2CaptureQueueHandle::Streaming(handle) => match handle.try_dequeue() {
+                 Ok(mut buffer) => {
+                     log::debug!("capture buffer {} dequeued", buffer.data.index());
+-                    // TODO handle buffer dequeuing successfully, but having an error
+-                    // buffer.data.has_error();
++                    // 驱动可能“成功地”出队一个其实解码失败的缓冲（rkvdec 在
++                    // DEC_RDY 未置位时静默标 VB2_BUF_STATE_ERROR，见
++                    // kernel rkvdec.c 的 vdpu381_irq_handler），此时缓冲里是
++                    // 未初始化的内存。不检查会把垃圾当解码结果显示出来，
++                    // 排障时完全看不出原因，所以直接报错。
++                    if buffer.data.flags().contains(v4l2r::ioctl::BufferFlags::ERROR) {
++                        log::error!(
++                            "capture buffer {} dequeued with the ERROR flag set",
++                            buffer.data.index()
++                        );
++                        return Err(QueueError::BufferError);
++                    }
+                     let mut frame = buffer.take_handles().expect("Missing handle on dequeue!").0;
+                     frame.process_dqbuf(self.device.clone(), &self.format, &buffer.data);
+                     Ok(Some(V4l2CaptureBuffer::new(Arc::new(frame), buffer)))

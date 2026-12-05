@@ -201,9 +201,14 @@ BOARD_PREBUILT_DTBOIMAGE = $(PRODUCT_OUT)/$(BOARD_DTBO_UNSIGNED)
 #   simple-framebuffer 交接（那条路径会让 DRM 接管 bootloader 配置过的 VOP/DSI，
 #   出现 POST_BUF_EMPTY 与 IOMMU 冲突）。
 #   log_buf_len=4M：默认 log buffer 抓不到早期启动日志，放大到 4 MiB 便于 dmesg 回看。
+#   cma=512M：Codec2 解码的 capture buffer 从 CMA dma-buf heap 分配
+#   （/dev/dma_heap/default_cma_region）。1080p 每个约 4.2 MB（YUV + colmv），
+#   DPB 通常 8~12 个，4K 时每个约 17 MB（对齐后），核心 config 的默认
+#   CMA 只有 16 MiB，必须在此放大。
 BOARD_KERNEL_CMDLINE += \
     init=/init \
     printk.devkmsg=on \
+    cma=512M \
     console=drm_log \
     console=ttyS2,1500000n8 \
     firmware_class.path=/vendor/firmware \
