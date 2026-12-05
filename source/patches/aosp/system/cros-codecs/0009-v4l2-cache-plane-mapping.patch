@@ -1,0 +1,231 @@
+From: 6xyun <6xyun@localhost>
+Subject: [PATCH] video_frame: 缓存 capture buffer 的 mmap 映射
+
+`V4l2MmapVideoFrame::map()` 每次取帧都会对 capture buffer 做一次
+`mmap` + `munmap`。rkvdec 的 CAPTURE buffer 以 dma-buf 形式映射，1080p
+一帧约 768 页，首次访问每一页都要走 dma-buf 的 fault 路径。实测这部分
+每帧要 20 ms 上下（profile: dequeue=24.4ms / fetch=1.0ms /
+copyY=2.3ms / copyUV=0.9ms）。
+
+buffer 在 REQBUFS 有效期内 mem_offset / length 不变，因此新增
+`V4l2PlaneCache`，按 buffer index 缓存 `PlaneMapping`。缓存由解码器
+创建、在所有帧之间共享（帧对象会在 capture buffer 之间轮转，放在帧里
+命中率很低）；格式变化 / flush 时清空缓存。
+
+Signed-off-by: 6xyun <6xyun@localhost>
+---
+
+--- a/src/video_frame/v4l2_mmap_video_frame.rs
++++ b/src/video_frame/v4l2_mmap_video_frame.rs
+@@ -15,6 +15,10 @@
+ use crate::Fourcc;
+ use crate::Resolution;
+ 
++use std::collections::HashMap;
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::Mutex;
++
+ use crate::v4l2r::device::Device;
+ use v4l2r::bindings::v4l2_plane;
+ use v4l2r::ioctl::{mmap, PlaneMapping, V4l2Buffer};
+@@ -22,7 +26,7 @@
+ use v4l2r::Format;
+ 
+ pub struct V4l2MmapMapping {
+-    planes: Vec<PlaneMapping>,
++    planes: Vec<&'static [u8]>,
+     /// 单平面（contiguous）布局下 plane0 里 Y / UV 的长度。
+     ///
+     /// 主线 stateless rkvdec 的 NV12 是 `Y | UV | colmv` 连续排在一个 plane 里
+@@ -35,10 +39,10 @@
+     fn get(&self) -> Vec<&[u8]> {
+         match self.contiguous_split {
+             Some((y_size, uv_size)) => {
+-                let plane: &[u8] = &*self.planes[0].data;
++                let plane = self.planes[0];
+                 vec![&plane[..y_size], &plane[y_size..y_size + uv_size]]
+             }
+-            None => self.planes.iter().map(|x| &*x.data).collect(),
++            None => self.planes.clone(),
+         }
+     }
+ }
+@@ -49,6 +53,77 @@
+     }
+ }
+ 
++struct CachedPlanes {
++    /// 每个 plane 的 (mem_offset, length)，用于判断 buffer 是否被重新分配。
++    layout: Vec<(u32, u32)>,
++    planes: Vec<PlaneMapping>,
++}
++
++/// capture buffer 的 mmap 缓存。
++///
++/// `map()` 原先每次调用都会对 capture buffer 做一次 `mmap` + `munmap`。
++/// rkvdec 的 capture buffer 是 dma-buf，1080p 一帧约 768 页，每页首次访问
++/// 都要走一遍 dma-buf 的 fault 路径，30fps 下每帧十几到二十毫秒都耗在这里。
++/// buffer 在 REQBUFS 有效期内 `mem_offset` / `length` 不变，因此按 buffer
++/// index 缓存映射，整场播放每个 buffer 只映射一次。
++///
++/// 缓存由解码器（shim）创建、在所有帧之间共享：cros-codecs 的帧对象会在
++/// capture buffer 之间轮转，缓存放在帧对象里命中率很低。
++#[derive(Default)]
++pub struct V4l2PlaneCache {
++    entries: Mutex<HashMap<u32, CachedPlanes>>,
++    /// 实际执行过的 mmap 次数，用于确认缓存是否命中。
++    mmap_count: AtomicU64,
++}
++
++impl V4l2PlaneCache {
++    pub fn new() -> Self {
++        Self::default()
++    }
++
++    /// 实际执行过的 mmap 次数（诊断用）。
++    pub fn mmap_count(&self) -> u64 {
++        self.mmap_count.load(Ordering::Relaxed)
++    }
++
++    /// 格式变化 / flush 之后调用，丢弃所有映射。
++    pub fn clear(&self) {
++        if let Ok(mut entries) = self.entries.lock() {
++            entries.clear();
++        }
++    }
++
++    fn get_or_map(
++        &self,
++        index: u32,
++        device: &Arc<Device>,
++        layout: Vec<(u32, u32)>,
++    ) -> Result<Vec<&'static [u8]>, String> {
++        let mut entries = self.entries.lock().map_err(|_| "Plane cache poisoned".to_string())?;
++        let remap = match entries.get(&index) {
++            Some(cached) => cached.layout != layout,
++            None => true,
++        };
++        if remap {
++            let planes = layout
++                .iter()
++                .map(|(offset, length)| unsafe { mmap(device, *offset, *length) })
++                .collect::<Result<Vec<_>, _>>()
++                .map_err(|err| format!("Error mmap'ing buffer {err}"))?;
++            self.mmap_count.fetch_add(1, Ordering::Relaxed);
++            entries.insert(index, CachedPlanes { layout, planes });
++        }
++        let cached = entries.get(&index).expect("cache entry just inserted");
++        // SAFETY: PlaneMapping 指向的 mmap 区域在缓存替换/buffer 重新分配之前
++        // 一直有效；同一个解码会话只有一个线程读取这些平面。
++        Ok(cached
++            .planes
++            .iter()
++            .map(|p| unsafe { std::slice::from_raw_parts(p.data.as_ptr(), p.data.len()) })
++            .collect())
++    }
++}
++
+ pub struct V4l2MmapVideoFrame {
+     fourcc: Fourcc,
+     resolution: Resolution,
+@@ -56,6 +131,8 @@
+     device: Option<Arc<Device>>,
+     queue_format: Option<Format>,
+     buffer: Option<V4l2Buffer>,
++    /// 与同一解码会话的其他帧共享的 mmap 缓存。
++    cache: Arc<V4l2PlaneCache>,
+ }
+ 
+ impl Debug for V4l2MmapVideoFrame {
+@@ -71,6 +148,16 @@
+ 
+ impl V4l2MmapVideoFrame {
+     pub fn new(fourcc: Fourcc, resolution: Resolution) -> Self {
++        Self::new_with_cache(fourcc, resolution, Arc::new(V4l2PlaneCache::new()))
++    }
++
++    /// 使用共享的 mmap 缓存创建帧。同一解码会话的所有帧应共用同一个缓存，
++    /// 否则帧对象在 buffer 之间轮转时命中率很低。
++    pub fn new_with_cache(
++        fourcc: Fourcc,
++        resolution: Resolution,
++        cache: Arc<V4l2PlaneCache>,
++    ) -> Self {
+         // 单平面（contiguous）格式同样支持：驱动侧只有一个 mplane plane，
+         // 逻辑上的 Y / UV 由 map_helper() 按 queue_format 的
+         // bytesperline/height 切分出来。
+@@ -81,22 +168,28 @@
+             device: None,
+             queue_format: None,
+             buffer: None,
++            cache: cache,
+         }
+     }
+ 
+-    fn map_helper(&self) -> Result<V4l2MmapMapping, String> {
++    /// 当前 capture buffer 的索引（dequeue 之后才有值）。
++    pub fn buffer_index(&self) -> Option<u32> {
++        self.buffer.as_ref().map(|buffer| buffer.index())
++    }
++
++    fn map_helper(&self) -> Result<(Vec<&'static [u8]>, Option<(usize, usize)>), String> {
+         let device = self.device.as_ref().ok_or("No V4L2 device!".to_string())?;
+         // SAFETY: The unsafe block is just because we're accessing a union, which is guaranteed
+         // to be initialized in this circumstance because the handle is of type MmapHandle.
+-        let planes = self
+-            .buffer
+-            .as_ref()
+-            .ok_or("No V4L2 buffer!")?
++        let buffer = self.buffer.as_ref().ok_or("No V4L2 buffer!")?;
++        let layout: Vec<(u32, u32)> = buffer
+             .as_v4l2_planes()
+             .iter()
+-            .map(|x| unsafe { mmap(device, x.m.mem_offset, x.length) })
+-            .collect::<Result<Vec<_>, _>>()
+-            .map_err(|err| format!("Error mmap'ing buffer {err}"))?;
++            // SAFETY: plane 来自刚 dequeue 的 buffer，union 的 m 成员有效。
++            .map(|x| unsafe { (x.m.mem_offset, x.length) })
++            .collect();
++        let index = self.buffer_index().ok_or("No V4L2 buffer index!".to_string())?;
++        let planes = self.cache.get_or_map(index, device, layout)?;
+ 
+         let contiguous_split = if self.is_contiguous() {
+             let format = self.queue_format.as_ref().ok_or("No queue format!".to_string())?;
+@@ -104,10 +197,10 @@
+             let height = format.height as usize;
+             let y_size = bytesperline * height;
+             let uv_size = bytesperline * height / 2;
+-            if planes[0].data.len() < y_size + uv_size {
++            if planes[0].len() < y_size + uv_size {
+                 return Err(format!(
+                     "Contiguous plane too small: {} < {}",
+-                    planes[0].data.len(),
++                    planes[0].len(),
+                     y_size + uv_size
+                 ));
+             }
+@@ -116,7 +209,7 @@
+             None
+         };
+ 
+-        Ok(V4l2MmapMapping { planes: planes, contiguous_split: contiguous_split })
++        Ok((planes, contiguous_split))
+     }
+ }
+ 
+@@ -192,11 +285,13 @@
+     }
+ 
+     fn map<'a>(&'a self) -> Result<Box<dyn ReadMapping<'a> + 'a>, String> {
+-        Ok(Box::new(self.map_helper()?))
++        let (planes, contiguous_split) = self.map_helper()?;
++        Ok(Box::new(V4l2MmapMapping { planes, contiguous_split }))
+     }
+ 
+     fn map_mut<'a>(&'a mut self) -> Result<Box<dyn WriteMapping<'a> + 'a>, String> {
+-        Ok(Box::new(self.map_helper()?))
++        let (planes, contiguous_split) = self.map_helper()?;
++        Ok(Box::new(V4l2MmapMapping { planes, contiguous_split }))
+     }
+ 
+     #[cfg(feature = "v4l2")]

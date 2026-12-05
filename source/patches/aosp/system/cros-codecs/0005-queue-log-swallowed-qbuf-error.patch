@@ -1,0 +1,45 @@
+From: 6xyun <6xyun@localhost>
+Subject: [PATCH] device/v4l2: 打印被吞掉的 QBUF 失败原因
+
+主线 stateless rkvdec 上跑 ccdec，第一次提交图片时只看到
+
+    Unhandled error message from decoder DecoderError(failed to queue buffer.
+
+没有任何 errno。原因是 From<v4l2r::...::QueueError> 把内层错误整个丢弃：
+
+    fn from(_err: v4l2r::device::queue::qbuf::QueueError<B>) -> Self {
+        QueueError::BufferQueue
+    }
+
+而 v4l2r 的 QBufIoctlError 明确带着信息（ioctl/qbuf.rs:22）：
+
+    Other(Errno)            // 驱动返回的 errno
+    NumPlanesMismatch(.,.)  // 平面数不对
+    DataOffsetNotSupported
+
+bring-up 阶段这就是唯一的线索来源，补一条 log::debug。类型与传播不变，
+上层行为不受影响。
+
+验证：
+  m ccdec_vendor
+  RUST_LOG=debug ./ccdec_vendor --input-format h264 sample_1080p.264
+  应看到 “QBUF failed: IoctlError(Other(<errno>))” 之类的具体原因
+
+---
+diff --git a/src/device/v4l2/stateless/queue.rs b/src/device/v4l2/stateless/queue.rs
+index 90c4d67..fca6951 100644
+--- a/src/device/v4l2/stateless/queue.rs
++++ b/src/device/v4l2/stateless/queue.rs
+@@ -111,7 +111,11 @@ impl From<QueueError> for DecodeError {
+ }
+ 
+ impl<B: BufferHandles> From<v4l2r::device::queue::qbuf::QueueError<B>> for QueueError {
+-    fn from(_err: v4l2r::device::queue::qbuf::QueueError<B>) -> Self {
++    fn from(err: v4l2r::device::queue::qbuf::QueueError<B>) -> Self {
++        // 上游把 QBUF 的失败原因整个丢掉（只留 QueueError::BufferQueue），
++        // 驱动返回的 errno 与平面数不匹配这类错误在日志里完全看不出来。
++        // 这里补一条 debug，错误类型与传播路径保持不变。
++        log::debug!("QBUF failed: {:?}", err.error);
+         QueueError::BufferQueue
+     }
+ }

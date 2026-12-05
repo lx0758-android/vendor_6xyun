@@ -1,0 +1,39 @@
+From: 6xyun <6xyun@localhost>
+Subject: [PATCH] Android.bp: rename test_data filegroup to cros_codecs_test_data
+
+Soong 的模块名是全仓唯一的。cros-codecs 的 `filegroup { name: "test_data" }`
+与 trusty 的 `trusty/user/desktop/app/finger_guard/Android.bp` 同名，构建
+orangepi_3b 时直接失败：
+
+    error: system/cros-codecs/Android.bp:143:1: module "test_data" already defined
+           trusty/user/desktop/app/finger_guard/Android.bp:25:1 <-- previous definition here
+
+把这个仅本地测试使用的 filegroup 改成带前缀的名字，同时更新 `ccdec_test` 的
+data 引用。Rust 源码里的 `src/codec/*/test_data` 是文件系统相对路径，不受影响。
+
+验证：
+  m libcros_codecs ccdec
+
+---
+diff --git a/Android.bp b/Android.bp
+index 14b5b68..8ec70e7 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -86,7 +86,7 @@ rust_test {
+         "libserde_json",
+     ],
+     data: [
+-        ":test_data",
++        ":cros_codecs_test_data",
+     ],
+     data_bins: ["ccdec"],
+     // TODO(b/394365384): Group shared dependencies with rust_defaults
+@@ -141,7 +141,7 @@ rust_test {
+ }
+ 
+ filegroup {
+-    name: "test_data",
++    name: "cros_codecs_test_data",
+     srcs: [
+         "src/codec/av1/test_data/*",
+         "src/codec/h264/test_data/*",

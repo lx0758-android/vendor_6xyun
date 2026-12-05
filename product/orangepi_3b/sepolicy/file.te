@@ -13,3 +13,8 @@ type vbmeta_block_device, dev_type;
 # /dev/rfkill：内核 rfkill 全局开关设备。蓝牙 HAL 通过它解除/恢复软阻塞，
 # 内核驱动在该路径上完成 UWE5622 的上电与厂商初始化。
 type rfkill_device, dev_type;
+
+# /dev/media*：V4L2 media controller 节点。cros-codecs 的 V4l2Device 会打开
+# 它查询 request API / media topology；AOSP 只给 /dev/video* 定义了
+# video_device，mediaX 默认落在 device 类型上，mediacodec 无权访问。
+type media_device, dev_type;

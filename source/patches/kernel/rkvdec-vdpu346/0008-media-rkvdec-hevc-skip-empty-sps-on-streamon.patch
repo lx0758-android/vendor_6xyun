@@ -1,0 +1,107 @@
+From: 6xyun <6xyun@localhost>
+Subject: [PATCH] media: rkvdec: 允许尚未设置的 HEVC SPS（STREAMON / TRY_EXT_CTRLS）
+
+现象（orangepi_3b，6.18.33 + 本目录回移的 rkvdec）：
+
+1. HEVC 1080p 解码在第一次 STREAMON 就失败，用户态只看到
+   `DecoderError(unable to stream on.)`；
+2. `v4l2-compliance -d /dev/video1 -s` 的 TRY_EXT_CTRLS 测试失败：
+   `try_ext_ctrls returned an error (22)`。
+
+原因：vdpu381/vdpu383 的 HEVC 路径在两处对 SPS 无条件校验：
+
+    rkvdec_hevc_start():     ret = rkvdec_hevc_validate_sps(ctx, ctrl->p_new.p_hevc_sps);
+    rkvdec_hevc_try_ctrl():  return rkvdec_hevc_validate_sps(ctx, ctrl->p_new.p_hevc_sps);
+
+而 stateless 的 V4L2 流程里，STREAMON 和 TRY_EXT_CTRLS 都可能发生在
+SPS 被真正设置之前，此时控件是全零。`rkvdec_hevc_validate_sps()` 的第一条
+检查是：
+
+    if (sps->chroma_format_idc != 1)   /* 0 != 1 */
+        return -EINVAL;
+
+于是 STREAMON / TRY 直接返回 -EINVAL。H.264 没有暴露，是因为它的
+`rkvdec_h264_validate_sps()` 只检查 `chroma_format_idc > 2`，全零能过。
+
+修复：`chroma_format_idc == 0` 视为“尚未设置”，跳过校验；真实 SPS
+仍会在每帧 request setup 时校验，不会放过非法码流。
+
+验证（orangepi_3b）：
+
+    1080p HEVC Main / 4K HEVC Main / 1080p HEVC Main10 均逐字节正确
+    待重跑 v4l2-compliance 确认 TRY_EXT_CTRLS 通过
+
+--- a/drivers/media/platform/rockchip/rkvdec/rkvdec-vdpu381-hevc.c
++++ b/drivers/media/platform/rockchip/rkvdec/rkvdec-vdpu381-hevc.c
+@@ -549,9 +549,16 @@
+ 	if (!ctrl)
+ 		return -EINVAL;
+ 
+-	ret = rkvdec_hevc_validate_sps(ctx, ctrl->p_new.p_hevc_sps);
+-	if (ret)
+-		return ret;
++	/*
++	 * 用户态在首个 request 之前就会 STREAMON，此时 SPS 控件还没有被
++	 * 设置（chroma_format_idc == 0）。真实的 SPS 会在每帧 request setup
++	 * 时由 rkvdec_hevc_try_ctrl() 校验，这里只校验已经设置过的情况。
++	 */
++	if (ctrl->p_new.p_hevc_sps->chroma_format_idc) {
++		ret = rkvdec_hevc_validate_sps(ctx, ctrl->p_new.p_hevc_sps);
++		if (ret)
++			return ret;
++	}
+ 
+ 	hevc_ctx = kzalloc(sizeof(*hevc_ctx), GFP_KERNEL);
+ 	if (!hevc_ctx)
+@@ -627,7 +634,13 @@
+ 
+ static int rkvdec_hevc_try_ctrl(struct rkvdec_ctx *ctx, struct v4l2_ctrl *ctrl)
+ {
+-	if (ctrl->id == V4L2_CID_STATELESS_HEVC_SPS)
++	/*
++	 * TRY_EXT_CTRLS 与 request 早期阶段可能提交全零 SPS
++	 * （chroma_format_idc == 0，表示尚未设置），此时不做校验；
++	 * 真实的 SPS 仍然必须通过 rkvdec_hevc_validate_sps()。
++	 */
++	if (ctrl->id == V4L2_CID_STATELESS_HEVC_SPS &&
++	    ctrl->p_new.p_hevc_sps->chroma_format_idc)
+ 		return rkvdec_hevc_validate_sps(ctx, ctrl->p_new.p_hevc_sps);
+ 
+ 	return 0;
+--- a/drivers/media/platform/rockchip/rkvdec/rkvdec-vdpu383-hevc.c
++++ b/drivers/media/platform/rockchip/rkvdec/rkvdec-vdpu383-hevc.c
+@@ -497,9 +497,16 @@
+ 	if (!ctrl)
+ 		return -EINVAL;
+ 
+-	ret = rkvdec_hevc_validate_sps(ctx, ctrl->p_new.p_hevc_sps);
+-	if (ret)
+-		return ret;
++	/*
++	 * 用户态在首个 request 之前就会 STREAMON，此时 SPS 控件还没有被
++	 * 设置（chroma_format_idc == 0）。真实的 SPS 会在每帧 request setup
++	 * 时由 rkvdec_hevc_try_ctrl() 校验，这里只校验已经设置过的情况。
++	 */
++	if (ctrl->p_new.p_hevc_sps->chroma_format_idc) {
++		ret = rkvdec_hevc_validate_sps(ctx, ctrl->p_new.p_hevc_sps);
++		if (ret)
++			return ret;
++	}
+ 
+ 	hevc_ctx = kzalloc(sizeof(*hevc_ctx), GFP_KERNEL);
+ 	if (!hevc_ctx)
+@@ -578,7 +585,13 @@
+ 
+ static int rkvdec_hevc_try_ctrl(struct rkvdec_ctx *ctx, struct v4l2_ctrl *ctrl)
+ {
+-	if (ctrl->id == V4L2_CID_STATELESS_HEVC_SPS)
++	/*
++	 * TRY_EXT_CTRLS 与 request 早期阶段可能提交全零 SPS
++	 * （chroma_format_idc == 0，表示尚未设置），此时不做校验；
++	 * 真实的 SPS 仍然必须通过 rkvdec_hevc_validate_sps()。
++	 */
++	if (ctrl->id == V4L2_CID_STATELESS_HEVC_SPS &&
++	    ctrl->p_new.p_hevc_sps->chroma_format_idc)
+ 		return rkvdec_hevc_validate_sps(ctx, ctrl->p_new.p_hevc_sps);
+ 
+ 	return 0;

@@ -1,0 +1,181 @@
+Subject: [PATCH] media: rockchip: rga: support NV15 10-bit source (downconvert to 8-bit)
+
+Add packed 10-bit YUV420 (NV15) as a source-only format. The RGA2 10-bit
+unpacker with 10-to-8 rounding is enabled and unscaled 10-bit blits are
+routed through the scaler at 1:1 to avoid the hardware quirk that
+mis-addresses every other 128-pixel tile on the direct fetch path.
+
+Plane offsets are derived from the line stride instead of the pixel
+width so that packed 10-bit lines (4 samples in 5 bytes) are located
+correctly. This is equivalent for all 8-bit YUV formats.
+
+Ported from the libva-v4l2_request avd-fixes patch by Ondrej Jirman,
+with the dma-buf descriptor hunk dropped because it is already handled
+by 0001-rga-allow-larger-dmabuf.patch.
+
+--- a/drivers/media/platform/rockchip/rga/rga-buf.c
++++ b/drivers/media/platform/rockchip/rga/rga-buf.c
+@@ -104,12 +104,17 @@
+ 
+ static int get_plane_offset(struct rga_frame *f, int plane)
+ {
++	/*
++	 * 平面偏移必须按行字节数（stride）算，不能按像素宽度算：NV15 这类
++	 * packed 10bit 格式一行 4 个分量占 5 字节，stride != width。对 8bit
++	 * YUV 格式 stride == width，行为不变。
++	 */
+ 	if (plane == 0)
+ 		return 0;
+ 	if (plane == 1)
+-		return f->width * f->height;
++		return f->stride * f->height;
+ 	if (plane == 2)
+-		return f->width * f->height + (f->width * f->height / f->fmt->uv_factor);
++		return f->stride * f->height + (f->stride * f->height / f->fmt->uv_factor);
+ 
+ 	return -EINVAL;
+ }
+--- a/drivers/media/platform/rockchip/rga/rga-hw.c
++++ b/drivers/media/platform/rockchip/rga/rga-hw.c
+@@ -185,6 +185,15 @@
+ 	dst_info.data.swap = ctx->out.fmt->color_swap;
+ 
+ 	/*
++	 * packed 10bit YUV 源（NV15）：打开硬件的 10bit unpack，目标固定是
++	 * 8bit，所以同时打开丢弃低 2 位时的舍入。
++	 */
++	if (ctx->in.fmt->yuv10) {
++		src_info.data.yuv10_e = 1;
++		src_info.data.yuv10_round_e = 1;
++	}
++
++	/*
+ 	 * CSC mode must only be set when the colorspace families differ between
+ 	 * input and output. It must remain unset (zeroed) if both are the same.
+ 	 */
+@@ -283,6 +292,18 @@
+ 	}
+ 
+ 	/*
++	 * 10bit 直通取数路径会错位访问每两个 128 像素块中的后一块（它按 8bit
++	 * 的块大小步进）；无缩放/旋转/镜像时改走 scaler 1:1（因子为 0）绕开，
++	 * 与厂商驱动的做法一致。
++	 */
++	if (ctx->in.fmt->yuv10 && !ctx->rotate && !ctx->hflip && !ctx->vflip) {
++		if (src_info.data.hscl_mode == RGA_SRC_HSCL_MODE_NO)
++			src_info.data.hscl_mode = RGA_SRC_HSCL_MODE_BYPASS;
++		if (src_info.data.vscl_mode == RGA_SRC_VSCL_MODE_NO)
++			src_info.data.vscl_mode = RGA_SRC_VSCL_MODE_BYPASS;
++	}
++
++	/*
+ 	 * Calculate the framebuffer virtual strides and active size,
+ 	 * note that the step of vir_stride / vir_width is 4 byte words
+ 	 */
+--- a/drivers/media/platform/rockchip/rga/rga-hw.h
++++ b/drivers/media/platform/rockchip/rga/rga-hw.h
+@@ -124,10 +124,14 @@
+ #define RGA_SRC_HSCL_MODE_NO 0
+ #define RGA_SRC_HSCL_MODE_DOWN 1
+ #define RGA_SRC_HSCL_MODE_UP 2
++/* 未公开：以 1:1（因子为 0）走 scaler 取数。10bit 源必须这样走，
++ * 否则直通路径会错位访问每两个 128 像素块中的后一块。 */
++#define RGA_SRC_HSCL_MODE_BYPASS 3
+ 
+ #define RGA_SRC_VSCL_MODE_NO 0
+ #define RGA_SRC_VSCL_MODE_DOWN 1
+ #define RGA_SRC_VSCL_MODE_UP 2
++#define RGA_SRC_VSCL_MODE_BYPASS 3
+ 
+ #define RGA_SRC_TRANS_ENABLE_R 1
+ #define RGA_SRC_TRANS_ENABLE_G 2
+@@ -214,8 +218,12 @@
+ 		/* [23:25] */
+ 		unsigned int dither_up_en:1;
+ 		unsigned int bic_coe_sel:2;
+-		/* [26:31] */
+-		unsigned int reserved:6;
++		/* [26:28] */
++		unsigned int vsp_mode:1;
++		unsigned int yuv10_e:1;
++		unsigned int yuv10_round_e:1;
++		/* [29:31] */
++		unsigned int reserved:3;
+ 	} data;
+ };
+ 
+--- a/drivers/media/platform/rockchip/rga/rga.c
++++ b/drivers/media/platform/rockchip/rga/rga.c
+@@ -294,6 +294,20 @@
+ 		.x_div = 1,
+ 	},
+ 	{
++		/*
++		 * packed 10bit YUV420SP（NV15），仅作为源：硬件不支持 10bit 输出，
++		 * 由 10bit unpack + 舍入得到 8bit 目标。
++		 */
++		.fourcc = V4L2_PIX_FMT_NV15,
++		.color_swap = RGA_COLOR_NONE_SWAP,
++		.hw_format = RGA_COLOR_FMT_YUV420SP,
++		.depth = 15,
++		.uv_factor = 4,
++		.y_div = 2,
++		.x_div = 1,
++		.yuv10 = 1,
++	},
++	{
+ 		.fourcc = V4L2_PIX_FMT_NV16,
+ 		.color_swap = RGA_COLOR_NONE_SWAP,
+ 		.hw_format = RGA_COLOR_FMT_YUV422SP,
+@@ -448,15 +462,23 @@
+ 
+ static int vidioc_enum_fmt(struct file *file, void *priv, struct v4l2_fmtdesc *f)
+ {
+-	struct rga_fmt *fmt;
++	unsigned int index = 0;
++	unsigned int i;
+ 
+-	if (f->index >= NUM_FORMATS)
+-		return -EINVAL;
++	for (i = 0; i < NUM_FORMATS; i++) {
++		/* NV15 只能作为源读取，不能出现在 CAPTURE 队列的格式列表里。 */
++		if (formats[i].yuv10 && V4L2_TYPE_IS_CAPTURE(f->type))
++			continue;
++
++		if (index == f->index) {
++			f->pixelformat = formats[i].fourcc;
++			return 0;
++		}
+ 
+-	fmt = &formats[f->index];
+-	f->pixelformat = fmt->fourcc;
++		index++;
++	}
+ 
+-	return 0;
++	return -EINVAL;
+ }
+ 
+ static int vidioc_g_fmt(struct file *file, void *priv, struct v4l2_format *f)
+@@ -490,6 +512,10 @@
+ 	if (!fmt)
+ 		fmt = &formats[0];
+ 
++	/* NV15 只能作为源读取；CAPTURE 队列请求 NV15 时退回默认 8bit 格式。 */
++	if (fmt->yuv10 && V4L2_TYPE_IS_CAPTURE(f->type))
++		fmt = &formats[0];
++
+ 	pix_fmt->width = clamp(pix_fmt->width,
+ 			       (u32)MIN_WIDTH, (u32)MAX_WIDTH);
+ 	pix_fmt->height = clamp(pix_fmt->height,
+--- a/drivers/media/platform/rockchip/rga/rga.h
++++ b/drivers/media/platform/rockchip/rga/rga.h
+@@ -21,6 +21,8 @@
+ 	u8 x_div;
+ 	u8 color_swap;
+ 	u8 hw_format;
++	/* packed 10bit YUV（NV15），只能作为源读取，不能作为目标写出。 */
++	u8 yuv10;
+ };
+ 
+ struct rga_frame {

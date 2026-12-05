@@ -41,11 +41,16 @@ cc_binary {
         "manifest_media_c2_6xyun.xml",
     ],
 
+    header_libs: [
+        "libcodec2_soft_common_headers",
+    ],
+
     shared_libs: [
         "libavservices_minijail",
         "libbase",
         "libcutils",
         "liblog",
+        "librkvdec_c2",
         "libv4l2_codec2_common",
         "libv4l2_codec2_components",
         "libv4l2_codec2_v4l2",
@@ -55,6 +60,7 @@ cc_binary {
         // 这些共享库由 Codec2 编码实现引入，本产品此前没有其它模块使用，
         // 必须显式要求安装，否则服务启动时 dynamic linker 找不到。
         "libc2plugin_store",
+        "librkvdec_c2",
         "libv4l2_codec2_common",
         "libv4l2_codec2_components",
         "libv4l2_codec2_v4l2",

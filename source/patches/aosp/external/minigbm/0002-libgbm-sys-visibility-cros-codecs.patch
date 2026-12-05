@@ -1,0 +1,30 @@
+From: 6xyun <6xyun@localhost>
+Subject: [PATCH] Android.bp: point libgbm_sys visibility at system/cros-codecs
+
+`libgbm_sys` 由 external/minigbm 导出，只对 gbm crate 和 cros-codecs 可见。
+AOSP main 的 `system/cros-codecs` 在本树落地后仍沿用旧路径
+`//system/desktop/cros-codecs`，Soong 会报：
+
+    module "libgbm_sys" is not visible to "//system/cros-codecs:libcros_codecs"
+
+cros-codecs 的 arm64 构建依赖 `libcros_codecs_defaults` 里的 `libgbm_sys`，
+不改这一行 `m libcros_codecs` 无法开始编译。本树没有 `system/desktop/cros-codecs`
+目录，修正为实际路径即可。
+
+验证：
+  m libcros_codecs    # 不再报可见性错误
+
+---
+diff --git a/Android.bp b/Android.bp
+index 71e6c62..c8e841b 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -235,7 +235,7 @@ rust_bindgen {
+     ],
+     visibility: [
+         "//external/rust/android-crates-io/crates/gbm",
+-        "//system/desktop/cros-codecs",
++        "//system/cros-codecs",
+     ],
+ }
+ 

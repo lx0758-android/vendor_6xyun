@@ -1,0 +1,58 @@
+From: 6xyun <6xyun@localhost>
+Subject: [PATCH] Android.bp: add ccdec_vendor, a vendor rust_binary of ccdec
+
+上游 ccdec 是 system 侧 rust_test。它链接 libgbm.so（gbm crate 的依赖），
+而本板 libgbm 只有 vendor 变体（external/minigbm，vendor_available: true）。
+把 out 里的产物 adb push 到 /data/local/tmp 直接执行会失败：
+
+    CANNOT LINK EXECUTABLE "./ccdec": library "libgbm.so" not found:
+    needed by main executable
+
+/data/local/tmp 走 default linker namespace，看不到 /vendor/lib64。装到
+/vendor/bin 后走 vendor namespace 即可运行。
+
+这里新增 vendor 变体而不是改上游 ccdec：ccdec 作为测试模块要保留
+test_suites / data 等配置，vendor 化会破坏它的 CTS 侧用法。解码路径只用
+mmap 帧，不实际使用 GBM，新增模块只为满足链接期依赖。
+
+验证：
+  m ccdec_vendor
+  adb push out/target/product/orangepi_3b/vendor/bin/ccdec_vendor /data/local/tmp/
+  ./ccdec_vendor --input-format h264 --output /data/local/tmp/out.yuv sample_1080p.264
+
+---
+--- a/Android.bp
++++ b/Android.bp
+@@ -157,3 +157,32 @@
+         "src/codec/**/README.md",
+     ],
+ }
++
++// ccdec 的 vendor 可执行变体。
++//
++// 上游 ccdec 是 system 侧的 rust_test，运行时要链接 libgbm.so；把产物放到
++// /data/local/tmp 直接执行会在 default linker namespace 里找不到该库：
++//
++//     CANNOT LINK EXECUTABLE "./ccdec": library "libgbm.so" not found
++//
++// libgbm 在本板是 vendor 库（external/minigbm，vendor_available: true），
++// 因此装到 /vendor/bin、走 vendor namespace 就能直接跑。解码路径只用
++// mmap 帧，不实际使用 GBM，这里只为满足链接期依赖。
++rust_binary {
++    name: "ccdec_vendor",
++    crate_name: "ccdec",
++    srcs: ["examples/ccdec/main.rs"],
++    vendor: true,
++    // 与 ccdec 一致，见 0002-androidbp-disable-ccdec-lints.patch
++    lints: "none",
++    features: [
++        "v4l2",
++        "backend",
++    ],
++    rustlibs: [
++        "libenv_logger",
++        "libcros_codecs",
++        "libargh",
++        "libserde_json",
++    ],
++}

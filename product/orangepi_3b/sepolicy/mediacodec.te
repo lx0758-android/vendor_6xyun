@@ -1,0 +1,11 @@
+# cros-codecs stateless 解码（rkvdec）在 mediacodec 域内运行。
+#
+# /dev/video1 的读写已由 system/sepolicy/vendor/mediacodec.te 允许；
+# 这里补 /dev/media0（media controller）的访问。
+allow mediacodec media_device:chr_file rw_file_perms;
+allow mediacodec media_device:dir search;
+
+# Codec2 解码的 capture buffer 从 CMA dma-buf heap 分配
+# （/dev/dma_heap/default_cma_region，见 ueventd.rc）。AOSP 只给了
+# mediacodec 对 dmabuf_system_heap_device 的读权限。
+allow mediacodec dmabuf_heap_device:chr_file r_file_perms;

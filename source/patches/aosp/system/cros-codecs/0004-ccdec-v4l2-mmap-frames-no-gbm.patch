@@ -1,0 +1,137 @@
+From: 6xyun <6xyun@localhost>
+Subject: [PATCH] ccdec/c2_v4l2_decoder: 主线 stateless 驱动下用 MMAP 帧替代 GBM
+
+cros-codecs 的 V4L2 后端是按 ChromeOS 下游 rkvdec 写的，在本板（主线
+stateless rkvdec）上 ccdec 直接跑不起来，两处硬编码：
+
+1. examples/ccdec/main.rs 无条件打开 /dev/dri/renderD128 建 GBM 设备：
+
+       thread 'main' panicked at examples/ccdec/main.rs:113:
+       Could not open GBM device!: "Could not create GBM device from file!"
+
+   节点存在（打开成功），是 minigbm 的 gbm_create_device() 返回 NULL
+   （见 src/video_frame/gbm_video_frame.rs 的 GbmDevice::open）。而解码路径
+   根本不需要 GBM：src/c2_wrapper/c2_decoder.rs:218 的 V4L2 辅助帧池用的就是
+   V4l2MmapVideoFrame，即驱动 capture 队列的 MMAP 缓冲。
+
+2. src/c2_wrapper/c2_v4l2_decoder.rs 的 supported_output_formats() 只报
+   MM21（16x32 tile，见 image_processing::mm21_to_nv12），主线驱动报的是
+   线性 NV12，于是 C2DecoderWorker 走 ConvertingDecoder 分支做 CPU 去块化，
+   对线性缓冲结果必然是错的。
+
+改法：
+
+- main.rs 的 GBM 设备与帧池改为仅 vaapi 生效；v4l2 下帧池构造
+  V4l2MmapVideoFrame（NV12），与库内辅助池同构，出队时由 process_dqbuf()
+  绑定真实 device/format/buffer。输出帧类型用 CcVideoFrame 别名区分两个后端。
+- supported_output_formats() 增加 NV12，使请求 NV12 时命中 ImportingDecoder：
+  驱动缓冲直接交给调用方，不做任何像素转换。
+- backend/v4l2/decoder/stateless.rs 里 `stream_info.format = MM21` 的硬编码
+  不改：该字段在 Importing 路径无人读取（全仓仅 stateless.rs:134 一处赋值），
+  且上游同一行就带着 “TODO: Query the driver for the format”。
+
+验证（设备 orangepi_3b）：
+  m ccdec_vendor
+  LD_LIBRARY_PATH=/data/local/tmp/ccdec/lib ./ccdec_vendor \
+      --input-format h264 --output /data/local/tmp/out.yuv sample_1080p.264
+  预期 out.yuv = 1920*1080*1.5*帧数，且与 ffmpeg 软解结果一致
+
+---
+diff --git a/examples/ccdec/main.rs b/examples/ccdec/main.rs
+index 9f918d3..94c1b52 100644
+--- a/examples/ccdec/main.rs
++++ b/examples/ccdec/main.rs
+@@ -9,6 +9,7 @@ use std::borrow::Cow;
+ use std::fs::File;
+ use std::io::Read;
+ use std::io::Write;
++#[cfg(feature = "vaapi")]
+ use std::path::PathBuf;
+ use std::sync::Arc;
+ use std::sync::Mutex;
+@@ -39,9 +40,14 @@ use cros_codecs::image_processing::nv12_to_i420;
+ use cros_codecs::utils::align_up;
+ use cros_codecs::video_frame::frame_pool::FramePool;
+ use cros_codecs::video_frame::frame_pool::PooledVideoFrame;
++#[cfg(feature = "vaapi")]
+ use cros_codecs::video_frame::gbm_video_frame::GbmDevice;
++#[cfg(feature = "vaapi")]
+ use cros_codecs::video_frame::gbm_video_frame::GbmUsage;
++#[cfg(feature = "vaapi")]
+ use cros_codecs::video_frame::generic_dma_video_frame::GenericDmaVideoFrame;
++#[cfg(feature = "v4l2")]
++use cros_codecs::video_frame::v4l2_mmap_video_frame::V4l2MmapVideoFrame;
+ use cros_codecs::video_frame::VideoFrame;
+ use cros_codecs::video_frame::UV_PLANE;
+ use cros_codecs::video_frame::Y_PLANE;
+@@ -59,6 +65,13 @@ use crate::util::Md5Computation;
+ mod md5;
+ mod util;
+ 
++/// 解码输出帧的具体内存后端：`vaapi` 用 GBM 分配并导出为 DMA-BUF，
++/// `v4l2` 直接用驱动 capture 队列的 MMAP 帧。
++#[cfg(feature = "vaapi")]
++type CcVideoFrame = GenericDmaVideoFrame;
++#[cfg(feature = "v4l2")]
++type CcVideoFrame = V4l2MmapVideoFrame;
++
+ // Returns the frame iterator for IVF file.
+ fn create_vpx_frame_iterator(input: &[u8]) -> Box<dyn Iterator<Item = Cow<[u8]>> + '_> {
+     Box::new(IvfIterator::new(input).map(Cow::Borrowed))
+@@ -109,9 +122,11 @@ fn main() {
+     };
+     let stream_mode = Some(Md5Computation::Stream) == args.compute_md5;
+ 
++    #[cfg(feature = "vaapi")]
+     let gbm_device = Arc::new(
+         GbmDevice::open(PathBuf::from("/dev/dri/renderD128")).expect("Could not open GBM device!"),
+     );
++    #[cfg(feature = "vaapi")]
+     let framepool = Arc::new(Mutex::new(FramePool::new(move |stream_info: &StreamInfo| {
+         <Arc<GbmDevice> as Clone>::clone(&gbm_device)
+             .new_frame(
+@@ -124,6 +139,17 @@ fn main() {
+             .to_generic_dma_video_frame()
+             .expect("Could not export GBM frame to DMA frame!")
+     })));
++    #[cfg(feature = "v4l2")]
++    let framepool = Arc::new(Mutex::new(FramePool::new(move |stream_info: &StreamInfo| {
++        // V4L2 后端不需要 GBM：解码输出帧由驱动的 capture 队列（MMAP）提供，
++        // 这里只是准备同类型的空帧壳子，`process_dqbuf()` 在出队时会把
++        // 真实的 device/格式/缓冲区句柄绑进来。与 c2_decoder.rs 中
++        // V4L2 辅助帧池的构造方式一致。
++        V4l2MmapVideoFrame::new(
++            Fourcc::from(b"NV12"),
++            stream_info.display_resolution.clone(),
++        )
++    })));
+     // This is a workaround to get "copy by clone" semantics for closure variable capture since
+     // Rust lacks the appropriate syntax to express this concept.
+     let _framepool = framepool.clone();
+@@ -135,7 +161,7 @@ fn main() {
+     let frames_needed = Arc::new(AtomicU64::new((*golden_iter.lock().unwrap()).len() as u64));
+ 
+     let _frames_needed = frames_needed.clone();
+-    let on_new_frame = move |job: C2DecodeJob<PooledVideoFrame<GenericDmaVideoFrame>>| {
++    let on_new_frame = move |job: C2DecodeJob<PooledVideoFrame<CcVideoFrame>>| {
+         if args.output.is_none() && args.compute_md5.is_none() && args.golden.is_none() {
+             return;
+         }
+diff --git a/src/c2_wrapper/c2_v4l2_decoder.rs b/src/c2_wrapper/c2_v4l2_decoder.rs
+index 7858d24..297a7f0 100644
+--- a/src/c2_wrapper/c2_v4l2_decoder.rs
++++ b/src/c2_wrapper/c2_v4l2_decoder.rs
+@@ -34,7 +34,12 @@ impl C2DecoderBackend for C2V4L2Decoder {
+ 
+     // TODO: Actually query the driver for this information.
+     fn supported_output_formats(&self) -> Vec<Fourcc> {
+-        vec![Fourcc::from(b"MM21")]
++        // 上游只列 MM21（16x32 tile 半平面，见 image_processing::mm21_to_nv12），
++        // 那是 ChromeOS 下游 rkvdec 的输出布局。主线 stateless rkvdec 的
++        // CAPTURE 队列提供线性 NV12（设备实测 VIDIOC_ENUM_FMT 只报 NV12），
++        // 列上 NV12 之后 C2DecoderWorker 会选择 ImportingDecoder，直接把驱动
++        // 缓冲交给调用方，避免走 CPU 端 mm21 去块化转换（对线性缓冲是错的）。
++        vec![Fourcc::from(b"NV12"), Fourcc::from(b"MM21")]
+     }
+ 
+     fn get_decoder<V: VideoFrame + 'static>(

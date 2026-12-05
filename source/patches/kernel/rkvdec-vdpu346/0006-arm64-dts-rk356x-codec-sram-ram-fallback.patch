@@ -1,0 +1,52 @@
+From: 6xyun <6xyun@localhost>
+Subject: [PATCH] arm64: dts: rockchip: rk356x: 取消 vdec 的 codec SRAM 绑定（备用）
+
+状态：未应用。这是 0005 的备用方案，只有在上电顺序修复后 STREAMON 仍然
+SError 时才打。
+
+判断依据：驱动对 SRAM 池是可选的——
+
+    rkvdec.c:1976  rkvdec->sram_pool = of_gen_pool_get(pdev->dev.of_node, "sram", 0);
+    rkvdec.c:1977  if (!rkvdec->sram_pool && variant->num_rcb_sizes)
+    rkvdec.c:1978      dev_info(..., "No sram node, RCB will be stored in RAM\n");
+    rkvdec-rcb.c   ram_fallback: dma_alloc_coherent(...) /* RKVDEC_ALLOC_DMA */
+
+去掉 `sram@fdcc0000` 与 vdec 的 `sram` 引用后，RCB 走 dma_alloc_coherent()，
+在开启 vdec_mmu 的情况下拿到的是 DRAM 的 IOVA，不会再触碰 0xfdcc0000。
+代价是 VDPU 的行缓存表从片内 SRAM 变成 DRAM，属性能优化项，不影响正确性
+（本目录 README 的 RCB 表尺寸按 1080p/4K 估算已超过 0xb000，本来也放不下）。
+
+若打了本补丁后解码正常，说明 0xfdcc0000 这块区域在 RK3566 上不可访问，
+后续再按 TRM/下游 dts 核对正确地址。
+
+---
+--- a/arch/arm64/boot/dts/rockchip/rk356x-base.dtsi
++++ b/arch/arm64/boot/dts/rockchip/rk356x-base.dtsi
+@@ -380,19 +380,6 @@
+ 		reg = <0x0 0xfdca8000 0x0 0x8000>;
+ 	};
+ 
+-	sram@fdcc0000 {
+-		compatible = "mmio-sram";
+-		reg = <0x0 0xfdcc0000 0x0 0xb000>;
+-		ranges = <0x0 0x0 0xfdcc0000 0xb000>;
+-		#address-cells = <1>;
+-		#size-cells = <1>;
+-
+-		vdec_sram: codec-sram@0 {
+-			reg = <0x0 0xb000>;
+-			pool;
+-		};
+-	};
+-
+ 	pmucru: clock-controller@fdd00000 {
+ 		compatible = "rockchip,rk3568-pmucru";
+ 		reg = <0x0 0xfdd00000 0x0 0x1000>;
+@@ -698,7 +685,6 @@
+ 			 <&cru SRST_RKVDEC_CA>, <&cru SRST_RKVDEC_CORE>,
+ 			 <&cru SRST_RKVDEC_HEVC_CA>;
+ 		reset-names = "axi", "ahb", "cabac", "core", "hevc_cabac";
+-		sram = <&vdec_sram>;
+ 		status = "disabled";
+ 	};
+ 

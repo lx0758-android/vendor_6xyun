@@ -27,4 +27,28 @@
             <Limit name="bitrate" range="1-40000000" />
         </MediaCodec>
     </Encoders>
+    <Decoders>
+        <!--
+          主线 stateless V4L2 rkvdec + cros-codecs 解码器。
+          vdpu346 的 coded frmsize 上限是 4096x2304；H.264 以 16x16 宏块、
+          HEVC 以 64x64 CTU 为 block-size。
+        -->
+        <MediaCodec name="c2.rkvdec.avc.decoder" type="video/avc" rank="1">
+            <Limit name="size" min="16x16" max="4096x2304" />
+            <Limit name="alignment" value="2x2" />
+            <Limit name="block-size" value="16x16" />
+            <!-- 4K@30 需要 (3840/16)*(2160/16)*30 = 972000，上限要按
+                 4096x2304@60 留足（256*144*60 = 2211840），否则
+                 MediaCodecList 会把 4K H.264 过滤到软解。 -->
+            <Limit name="blocks-per-second" min="1" max="2211840" />
+            <Limit name="bitrate" range="1-40000000" />
+        </MediaCodec>
+        <MediaCodec name="c2.rkvdec.hevc.decoder" type="video/hevc" rank="1">
+            <Limit name="size" min="16x16" max="4096x2304" />
+            <Limit name="alignment" value="2x2" />
+            <Limit name="block-size" value="64x64" />
+            <Limit name="blocks-per-second" min="1" max="489600" />
+            <Limit name="bitrate" range="1-40000000" />
+        </MediaCodec>
+    </Decoders>
 </MediaCodecs>

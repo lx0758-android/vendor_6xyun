@@ -1,0 +1,86 @@
+// Copyright 2026 6xyun
+//
+// rkvdec stateless 解码器的 Codec2 组件（H.264 / HEVC）。
+//
+// 阶段 9.1 / 9.2：先提供 Rust C ABI shim 与一个最小的验证程序。
+// C++ SimpleC2Component 在 9.3 接入。
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+// cros-codecs 的 C ABI 封装（静态库，链入 vendor 的 Codec2 组件）。
+// Soong 的 rust_library 不接收 crate_type；C/C++ FFI 用 rust_ffi_static。
+rust_ffi_static {
+    name: "librkvdec_shim",
+    crate_name: "rkvdec_shim",
+    // Soong 的 Rust 模块只接受一个 crate root；`rga.rs` 由 lib.rs
+    // 里的 `mod rga;` 引入。
+    srcs: ["shim/src/lib.rs"],
+    edition: "2021",
+    vendor: true,
+    lints: "none",
+    // libcros_codecs 只在 arm64 / x86_64 上启用。
+    compile_multilib: "64",
+    rustlibs: [
+        "libcros_codecs",
+        "libnix",
+    ],
+}
+
+// 最小验证程序：rkvdec_shim_test <h264|hevc> <input> <output.nv12>
+cc_binary {
+    name: "rkvdec_shim_test",
+    vendor: true,
+    compile_multilib: "64",
+    srcs: [
+        "shim/test/rkvdec_shim_test.c",
+    ],
+    local_include_dirs: ["shim/include"],
+    static_libs: [
+        "librkvdec_shim",
+    ],
+    shared_libs: [
+        "libbase",
+        "liblog",
+    ],
+    cflags: [
+        "-Wall",
+        "-Werror",
+    ],
+}
+
+// Codec2 解码组件（c2.rkvdec.avc.decoder / c2.rkvdec.hevc.decoder）。
+cc_library_shared {
+    name: "librkvdec_c2",
+    vendor: true,
+    compile_multilib: "64",
+    srcs: [
+        "c2/RkvdecC2Decoder.cpp",
+    ],
+    local_include_dirs: [
+        "c2",
+        "shim/include",
+    ],
+    static_libs: [
+        "librkvdec_shim",
+    ],
+    header_libs: [
+        "libarect_headers",
+        "libcodec2_headers",
+        "libhardware_headers",
+        "libnativewindow_headers",
+    ],
+    shared_libs: [
+        "libcodec2_soft_common",
+        "libcodec2_vndk",
+        "libcutils",
+        "liblog",
+        "libsfplugin_ccodec_utils",
+        "libstagefright_foundation",
+    ],
+    cflags: [
+        "-Wall",
+        "-Werror",
+    ],
+}
