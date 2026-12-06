@@ -1,0 +1,17 @@
+// VOP2 NV15 直出探针（独立 KMS 测试程序，编译进 vendor 分区，不进入系统镜像）。
+cc_binary {
+    name: "nv15_scanout_test",
+    vendor: true,
+    srcs: [
+        "nv15_scanout_test.c",
+    ],
+    shared_libs: [
+        "libdl",
+        "libdrm",
+        "libgbm",
+    ],
+    cflags: [
+        "-Wall",
+        "-Werror",
+    ],
+}

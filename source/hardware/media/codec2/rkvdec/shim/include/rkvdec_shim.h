@@ -27,6 +27,15 @@ typedef struct RkvdecFrameInfo {
     uint32_t fourcc; /* 驱动实际输出格式，8bit 为 'NV12' */
     uint64_t timestamp;
     uint64_t wait_ns; /* 推进解码 + 等硬件的耗时 */
+    /* 该帧底层 dma-buf fd（借用，有效期到 rkvdec_drop_frame/frame_copy），
+     * 用于把解码结果直接交给 KMS/HWC 验证零拷贝直出。 */
+    int32_t dmabuf_fd;
+    /* 外部 CAPTURE 缓冲的 token（由 RkvdecExternalAlloc 返回）。
+     * 0 表示该帧来自内部分配（dma-heap），需要走拷贝路径。 */
+    uint64_t buffer_token;
+    /* 驱动 CAPTURE 平面的真实布局（调试用）。 */
+    uint32_t bytesperline;
+    uint32_t coded_height;
 } RkvdecFrameInfo;
 
 /*
@@ -54,6 +63,19 @@ RkvdecDecoder* rkvdec_create(uint32_t codec);
  */
 typedef int (*RkvdecDmabufAlloc)(void* user, uint32_t width, uint32_t height, uint32_t size);
 void rkvdec_set_dmabuf_allocator(RkvdecDecoder* decoder, RkvdecDmabufAlloc alloc, void* user);
+
+/*
+ * 外部 CAPTURE 缓冲（零拷贝路径）。
+ *
+ * alloc 返回一个 dma-buf fd 和唯一 token；解码器在不再引用该缓冲时调用
+ * free(user, token)。调用方（C2）必须在 free 之前保持 GraphicBlock 存活。
+ * 外部 alloc 失败时解码器回退到 rkvdec_set_dmabuf_allocator() 的内部路径。
+ */
+typedef int (*RkvdecExternalAlloc)(void* user, uint32_t width, uint32_t height, uint32_t size,
+                                   uint64_t* token);
+typedef void (*RkvdecExternalFree)(void* user, uint64_t token);
+void rkvdec_set_external_allocator(RkvdecDecoder* decoder, RkvdecExternalAlloc alloc,
+                                   RkvdecExternalFree free_cb, void* user);
 
 /* 提交一个 Annex-B access unit（内部会拆 NAL 并复制数据）。 */
 int rkvdec_queue(RkvdecDecoder* decoder, const uint8_t* data, size_t len, uint64_t timestamp);

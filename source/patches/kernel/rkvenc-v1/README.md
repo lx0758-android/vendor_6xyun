@@ -78,10 +78,10 @@ fe2612f678e2751aed0badcd1014e16d6904910f2391752f875ea2d1dbc5d5d4  183-06
 
 ```bash
 git -C kernel-6.18/common am \
-  vendor/6xyun/source/patches/kernel/rkvenc-v1/0001-*.patch \
-  vendor/6xyun/source/patches/kernel/rkvenc-v1/0002-*.patch \
-  vendor/6xyun/source/patches/kernel/rkvenc-v1/0003-*.patch \
-  vendor/6xyun/source/patches/kernel/rkvenc-v1/0004-*.patch
+  vendor/6xyun/source/patches/kernel/rkvenc-v1/upstream/0001-*.patch \
+  vendor/6xyun/source/patches/kernel/rkvenc-v1/upstream/0002-*.patch \
+  vendor/6xyun/source/patches/kernel/rkvenc-v1/upstream/0003-*.patch \
+  vendor/6xyun/source/patches/kernel/rkvenc-v1/upstream/0004-*.patch
 ```
 
 这四个补丁在板级内核里合并为**一个**提交，应用后需要 `git reset --soft`

@@ -104,3 +104,39 @@ BUG_ON(mapping_gfp_constraint(mapping, __GFP_DMA32) &&
   swiotlb 弹跳时恢复每帧 sync；两者都不适合当前主线 RGA2 路径；
 - 若上游后续统一在 vb2 处理 DMABUF 的 swiotlb 场景，本补丁可以撤掉，
   但那样每帧会多一次 3MB/24MB 的弹跳回拷。
+
+---
+
+# 0002：恢复 Rockchip GEM create/map-offset ioctl
+
+对应变更：`orangepi-3b-nv15-direct-scanout`（NV15 零拷贝直出 Phase 1）。
+
+## 背景
+
+minigbm 的 **真实 rockchip 后端**（`DRV_ROCKCHIP`）不是用 `dumb_create`，而是用
+Rockchip 下游的 `DRM_IOCTL_ROCKCHIP_GEM_CREATE` 按任意 size 创建 GEM。NV15 的
+CAPTURE 缓冲必须使用 rkvdec 的 `bytesperline = 5/4 × width`，并在 YUV 数据后
+预留 colmv，无法用 dumb 的 64 字节 pitch 对齐表达。
+
+AOSP 6.18 内核只有 `rockchip_gem_dumb_create()`，因此
+`gbm_bo_create(DRM_FORMAT_NV15)` 在 `GEM_CREATE` 阶段返回 `EINVAL`。
+
+该接口是 Rockchip 早期下游 ABI，2020 年曾提交上游但未合入；本补丁只恢复
+用户空间需要的最小部分，不改变 GEM 分配语义（仍受 0001 的 DMA32 约束）。
+
+## 改动
+
+- 新增 `include/uapi/drm/rockchip_drm.h`；
+- `rockchip_drm_gem.c`：`rockchip_gem_create_ioctl()`、
+  `rockchip_gem_map_offset_ioctl()`；
+- `rockchip_drm_drv.c`：注册两个 ioctl，flags 为
+  `DRM_AUTH | DRM_RENDER_ALLOW`。
+
+## 验证
+
+```bash
+# 内核编译并刷入后
+/vendor/bin/nv15_scanout_test /dev/dma_heap/default_cma_region /dev/dri/card0 1 gbm
+```
+
+预期 `gbm_bo_create(NV15)` 成功，打印 `stride=4800 y_off=0 uv_off=...`。

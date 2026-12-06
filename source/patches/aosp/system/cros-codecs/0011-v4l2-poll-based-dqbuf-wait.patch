@@ -1,0 +1,112 @@
+From: 6xyun <6xyun@localhost>
+Subject: [PATCH] v4l2: 用 poll 等待 DQBUF，去掉指数退避睡眠
+
+CAPTURE 队列配置的是 `non_blocking_dqbuf`，`DeviceHandle::sync()` 在
+EAGAIN 时用 sleep 1ms → 2ms → 4ms… 的指数退避重试。这段退避直接变成每帧
+的固定延迟：实测 4K HEVC Main10 的 `pump` 阶段 6.7ms 基本就是 1+2+4 的
+睡眠，而硬件通常 1ms 内就完成了。
+
+高帧率压测（60fps 源）下，这段延迟把 4K Main10 的上限压到 51.5fps：
+
+    submit 11.7ms + pump 6.7ms = 18.4ms/帧  >  16.6ms(60fps 周期)
+
+改成在 V4L2 fd 上 `poll(POLLIN)` 等硬件完成，保留原来的 120ms 超时语义；
+`dequeue_output_buffer()` 的空闲等待同样从指数退避改为 `poll(2ms)`。
+
+验证：
+
+    setprop debug.rkvdec.c2.profile 1
+    # 播放 4K HEVC Main10 60fps 源
+    # 预期: pump 6.7ms → <1ms，fps 51.5 → 60
+
+Signed-off-by: 6xyun <6xyun@localhost>
+---
+
+diff --git a/src/device/v4l2/stateless/device.rs b/src/device/v4l2/stateless/device.rs
+index 8af3081..c843feb 100644
+--- a/src/device/v4l2/stateless/device.rs
++++ b/src/device/v4l2/stateless/device.rs
+@@ -4,11 +4,18 @@
+ 
+ use std::cell::RefCell;
+ use std::collections::HashMap;
++use std::os::fd::BorrowedFd;
+ use std::os::fd::{AsRawFd, RawFd};
+ use std::rc::{Rc, Weak};
+ use std::sync::Arc;
+ use std::thread::sleep;
+ use std::time::Duration;
++use std::time::Instant;
++
++use nix::poll::poll;
++use nix::poll::PollFd;
++use nix::poll::PollFlags;
++use nix::poll::PollTimeout;
+ 
+ use v4l2r::device::Device as VideoDevice;
+ use v4l2r::device::DeviceConfig;
+@@ -82,15 +89,19 @@ impl<V: VideoFrame> DeviceHandle<V> {
+         ioctl::Request::alloc(&self.media_device).expect("Failed to alloc request handle")
+     }
+     fn dequeue_output_buffer(&self) {
+-        let mut back_off_duration = Duration::from_millis(1);
++        // 同 sync()：用 poll 等待，而不是指数退避 sleep。
+         loop {
+             match self.output_queue.dequeue_buffer() {
+                 Ok(_) => {
+                     break;
+                 }
+                 Err(QueueError::BufferDequeue) => {
+-                    sleep(back_off_duration);
+-                    back_off_duration = back_off_duration + back_off_duration;
++                    let mut fds = [PollFd::new(
++                        // SAFETY: fd 由 video_device 持有，生命周期长于本次调用。
++                        unsafe { BorrowedFd::borrow_raw(self.video_device.as_raw_fd()) },
++                        PollFlags::POLLIN,
++                    )];
++                    let _ = poll(&mut fds, PollTimeout::from(2u16));
+                     continue;
+                 }
+                 Err(_) => panic!("handle this better"),
+@@ -133,8 +144,11 @@ impl<V: VideoFrame> DeviceHandle<V> {
+         }
+     }
+     fn sync(&mut self, timestamp: u64) -> V4l2CaptureBuffer<V> {
+-        let mut back_off_duration = Duration::from_millis(1);
+-        let time_out = Duration::from_millis(120);
++        // 原来是 "EAGAIN -> sleep 1ms,2ms,4ms..." 的指数退避。DQBUF 是
++        // non-blocking 的，退避粒度直接变成每帧的额外延迟：实测 4K Main10
++        // 的 pump 阶段 6.7ms 里绝大部分就是 1+2+4 的睡眠，而不是硬件解码。
++        // 改成在 V4L2 fd 上 poll(POLLIN)，硬件一完成就立刻返回。
++        let deadline = Instant::now() + Duration::from_millis(120);
+         loop {
+             match self.capture_queue.dequeue_buffer() {
+                 Ok(Some(buffer)) => {
+@@ -153,11 +167,24 @@ impl<V: VideoFrame> DeviceHandle<V> {
+                 }
+                 _ => (),
+             }
+-            back_off_duration = back_off_duration + back_off_duration;
+-            if back_off_duration > time_out {
++
++            let remaining = deadline.saturating_duration_since(Instant::now());
++            if remaining.is_zero() {
+                 panic!("there should not be a scenario where a queued frame is not returned.");
+             }
+-            sleep(back_off_duration);
++            let ms = remaining.as_millis().clamp(1, 120) as u16;
++            let mut fds = [PollFd::new(
++                // SAFETY: fd 由 video_device 持有，生命周期长于本次调用。
++                unsafe { BorrowedFd::borrow_raw(self.video_device.as_raw_fd()) },
++                PollFlags::POLLIN,
++            )];
++            if let Ok(n) = poll(&mut fds, PollTimeout::from(ms)) {
++                // V4L2 的 POLLIN 是 "任一队列可读"。如果是 OUTPUT 队列可读造成
++                // 的唤醒，CAPTURE 还是 EAGAIN，这里稍等一下避免忙等空转。
++                if n > 0 {
++                    sleep(Duration::from_micros(200));
++                }
++            }
+         }
+     }
+ }

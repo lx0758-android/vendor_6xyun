@@ -272,6 +272,13 @@ PRODUCT_PACKAGES_DEBUG += \
 PRODUCT_PACKAGES_DEBUG += \
     ccdec_vendor
 
+# NV15 零拷贝直出探针（Phase 0/1/2 验证用）。
+# 都是 vendor 可执行文件：从 /vendor/bin 运行才能加载 vendor 变体的 libgbm；
+# 放进 PRODUCT_PACKAGES_DEBUG 后，m vendorimage 会连带重建 vendor libgbm。
+PRODUCT_PACKAGES_DEBUG += \
+    nv15_scanout_test \
+    nv15_decode_scanout_test
+
 # 软件编解码器跑在 APEX 里，不提供 HAL 输入面；不切到 AIDL 图形缓冲源时，
 # 创建编码输入面会因取不到输入面而空指针崩溃（投屏/录屏必现）。
 PRODUCT_VENDOR_PROPERTIES += debug.stagefright.c2inputsurface=-1

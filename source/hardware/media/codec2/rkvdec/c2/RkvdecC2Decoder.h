@@ -49,6 +49,7 @@ private:
     struct PendingWork {
         uint64_t frameIndex;
         bool eos;
+        uint64_t enqueueNs;  // 提交时间，用于统计端到端解码时延
     };
 
     c2_status_t createDecoder();
@@ -99,6 +100,8 @@ private:
     std::shared_ptr<IntfImpl> mIntf;
     RkvdecDecoder* mDecoder;
     bool mIsHevc;
+    bool mMain10;
+    uint32_t mDirectHalFormat;
     bool mSignalledError;
     bool mSignalledEos;
 
@@ -119,6 +122,9 @@ private:
     std::atomic<uint64_t> mProfileMapNs;   // 目标块 map + 平面布局
     std::atomic<uint64_t> mProfileCopyMaxNs;  // 单帧拷贝耗时的最大值
     uint64_t mProfileWaitNs;
+    // 直出路径的端到端解码时延（提交 work -> 交付 Surface 块）。
+    uint64_t mProfileLatencyNs;
+    uint64_t mProfileLatencyMaxNs;
     // 输出侧计数：出帧 / 异步完成 / 未能立即出帧的 work。
     uint64_t mOutCount;
     uint64_t mFinishCount;   // finish() 调用次数
@@ -147,6 +153,25 @@ private:
     static int AllocDmabufThunk(void* user, uint32_t width, uint32_t height, uint32_t size);
     int allocDmabuf(uint32_t width, uint32_t height, uint32_t size);
 
+    // Phase 2：NV15 零拷贝直出。开启时 C2 把 Surface GraphicBlock 的 dma-buf
+    // 直接交给解码器作为 CAPTURE，并按 token 保持块的持有权直到解码器释放。
+    bool mDirect;
+    std::mutex mExternalLock;
+    std::map<uint64_t, std::shared_ptr<C2GraphicBlock>> mExternalBlocks;
+    uint64_t mNextExternalToken;
+    std::atomic<uint64_t> mDirectFrames;
+    bool mDirectSizeLogged;
+    bool mDirectLayoutLogged;
+    static int AllocExternalThunk(void* user, uint32_t width, uint32_t height, uint32_t size,
+                                  uint64_t* token);
+    static void FreeExternalThunk(void* user, uint64_t token);
+    int allocExternal(uint32_t width, uint32_t height, uint32_t size, uint64_t* token);
+    void freeExternal(uint64_t token);
+    std::shared_ptr<C2GraphicBlock> takeExternalBlock(uint64_t token);
+    void finishDirectFrame(uint64_t frameIndex, uint64_t timestamp,
+                           const std::shared_ptr<C2GraphicBlock>& block, uint32_t width,
+                           uint32_t height);
+
     RkvdecC2Decoder(const RkvdecC2Decoder&) = delete;
     RkvdecC2Decoder& operator=(const RkvdecC2Decoder&) = delete;
 };
@@ -155,6 +180,8 @@ private:
 std::unique_ptr<C2ComponentFactory> CreateRkvdecAvcDecoderFactory(
         const std::string& name, std::shared_ptr<C2ReflectorHelper> helper);
 std::unique_ptr<C2ComponentFactory> CreateRkvdecHevcDecoderFactory(
+        const std::string& name, std::shared_ptr<C2ReflectorHelper> helper);
+std::unique_ptr<C2ComponentFactory> CreateRkvdecHevcMain10DecoderFactory(
         const std::string& name, std::shared_ptr<C2ReflectorHelper> helper);
 
 }  // namespace android

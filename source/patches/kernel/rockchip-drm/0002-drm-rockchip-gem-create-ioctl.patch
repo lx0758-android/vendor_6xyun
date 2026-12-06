@@ -1,0 +1,196 @@
+From: 6xyun <6xyun@localhost>
+Subject: [PATCH] drm/rockchip: add GEM create/map-offset ioctls
+
+minigbm 的 rockchip 后端需要按“任意 size”创建 GEM：NV15 的 CAPTURE 缓冲
+必须使用 rkvdec 的 bytesperline（5/4 × width），并在 YUV 数据后预留
+colmv 区，无法用 dumb_create 的 64 字节 pitch 对齐和固定 bpp 表达。
+
+AOSP 的 6.18 内核只有 rockchip_gem_dumb_create()，没有下游的
+DRM_IOCTL_ROCKCHIP_GEM_CREATE / DRM_IOCTL_ROCKCHIP_GEM_MAP_OFFSET，因此
+minigbm 真实 rockchip 后端在 CREATE 时返回 -EINVAL。
+
+改动：
+- 新增 include/uapi/drm/rockchip_drm.h（struct drm_rockchip_gem_create /
+  drm_rockchip_gem_map_off 及 ioctl 号）；
+- rockchip_drm_gem.c 增加 rockchip_gem_create_ioctl()（按 args->size 调用
+  现有 rockchip_gem_create_with_handle()）与 rockchip_gem_map_offset_ioctl()
+  （走 drm_gem_dumb_map_offset()，对任意 GEM 对象都适用）；
+- rockchip_drm_drv.c 注册两个 ioctl（DRM_AUTH | DRM_RENDER_ALLOW）。
+
+验证：
+- 内核编译通过；
+- 设备上 minigbm 的 `gbm_bo_create(DRM_FORMAT_NV15)` 不再返回 EINVAL；
+- `nv15_scanout_test ... gbm` 能打印 stride/UV 偏移并成功扫描。
+
+该 ioctl 是最初 Rockchip 下游接口，2020 年曾提交上游但未合入；这里只
+恢复用户空间最小需要，不改 GEM 分配语义（仍使用 DMA32 页补丁）。
+---
+diff --git a/include/uapi/drm/rockchip_drm.h b/include/uapi/drm/rockchip_drm.h
+new file mode 100644
+index 000000000000..66e87f5ae4be
+--- /dev/null
++++ b/include/uapi/drm/rockchip_drm.h
+@@ -0,0 +1,62 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++/*
++ * Copyright (c) Fuzhou Rockchip Electronics Co.Ltd
++ * Authors:
++ *	Mark Yao <yzq@rock-chips.com>
++ *
++ * Userspace interface for creating Rockchip GEM objects of an arbitrary
++ * size and obtaining their mmap offset. AOSP kernels do not carry these
++ * downstream ioctls; they are needed by minigbm's rockchip backend to
++ * allocate decoder capture buffers with hardware-specific stride and
++ * trailing colmv space.
++ */
++
++#ifndef _UAPI_ROCKCHIP_DRM_H
++#define _UAPI_ROCKCHIP_DRM_H
++
++#include <drm/drm.h>
++
++#if defined(__cplusplus)
++extern "C" {
++#endif
++
++/**
++ * struct drm_rockchip_gem_create - create a GEM object with an explicit size
++ * @size: user-desired allocation size in bytes
++ * @flags: memory type / cache attribute requests (currently unused)
++ * @handle: returned GEM handle
++ */
++struct drm_rockchip_gem_create {
++	__u64 size;
++	__u32 flags;
++	__u32 handle;
++};
++
++/**
++ * struct drm_rockchip_gem_map_off - get the mmap offset of a GEM object
++ * @handle: GEM handle
++ * @pad: padding to 64-bit alignment
++ * @offset: returned mmap offset
++ */
++struct drm_rockchip_gem_map_off {
++	__u32 handle;
++	__u32 pad;
++	__u64 offset;
++};
++
++#define DRM_ROCKCHIP_GEM_CREATE		0x00
++#define DRM_ROCKCHIP_GEM_MAP_OFFSET	0x01
++
++#define DRM_IOCTL_ROCKCHIP_GEM_CREATE						\
++	DRM_IOWR(DRM_COMMAND_BASE + DRM_ROCKCHIP_GEM_CREATE,			\
++		 struct drm_rockchip_gem_create)
++
++#define DRM_IOCTL_ROCKCHIP_GEM_MAP_OFFSET					\
++	DRM_IOWR(DRM_COMMAND_BASE + DRM_ROCKCHIP_GEM_MAP_OFFSET,			\
++		 struct drm_rockchip_gem_map_off)
++
++#if defined(__cplusplus)
++}
++#endif
++
++#endif /* _UAPI_ROCKCHIP_DRM_H */
+diff --git a/drivers/gpu/drm/rockchip/rockchip_drm_drv.c b/drivers/gpu/drm/rockchip/rockchip_drm_drv.c
+index cf6fd7b709e2..41ec08fc9017 100644
+--- a/drivers/gpu/drm/rockchip/rockchip_drm_drv.c
++++ b/drivers/gpu/drm/rockchip/rockchip_drm_drv.c
+@@ -21,9 +21,11 @@
+ #include <drm/drm_drv.h>
+ #include <drm/drm_fbdev_dma.h>
+ #include <drm/drm_gem_dma_helper.h>
++#include <drm/drm_ioctl.h>
+ #include <drm/drm_of.h>
+ #include <drm/drm_probe_helper.h>
+ #include <drm/drm_vblank.h>
++#include <drm/rockchip_drm.h>
+ 
+ #if defined(CONFIG_ARM_DMA_USE_IOMMU)
+ #include <asm/dma-iommu.h>
+@@ -253,11 +255,20 @@ static void rockchip_drm_unbind(struct device *dev)
+ 
+ DEFINE_DRM_GEM_FOPS(rockchip_drm_driver_fops);
+ 
++static const struct drm_ioctl_desc rockchip_ioctls[] = {
++	DRM_IOCTL_DEF_DRV(ROCKCHIP_GEM_CREATE, rockchip_gem_create_ioctl,
++			  DRM_AUTH | DRM_RENDER_ALLOW),
++	DRM_IOCTL_DEF_DRV(ROCKCHIP_GEM_MAP_OFFSET, rockchip_gem_map_offset_ioctl,
++			  DRM_AUTH | DRM_RENDER_ALLOW),
++};
++
+ static const struct drm_driver rockchip_drm_driver = {
+ 	.driver_features	= DRIVER_MODESET | DRIVER_GEM | DRIVER_ATOMIC,
+ 	.dumb_create		= rockchip_gem_dumb_create,
+ 	.gem_prime_import_sg_table	= rockchip_gem_prime_import_sg_table,
+ 	DRM_FBDEV_DMA_DRIVER_OPS,
++	.ioctls			= rockchip_ioctls,
++	.num_ioctls		= ARRAY_SIZE(rockchip_ioctls),
+ 	.fops			= &rockchip_drm_driver_fops,
+ 	.name	= DRIVER_NAME,
+ 	.desc	= DRIVER_DESC,
+diff --git a/drivers/gpu/drm/rockchip/rockchip_drm_gem.c b/drivers/gpu/drm/rockchip/rockchip_drm_gem.c
+index 564388bf1e80..9abbd5db2880 100644
+--- a/drivers/gpu/drm/rockchip/rockchip_drm_gem.c
++++ b/drivers/gpu/drm/rockchip/rockchip_drm_gem.c
+@@ -6,6 +6,7 @@
+ 
+ #include <linux/dma-buf.h>
+ #include <linux/iommu.h>
++#include <linux/limits.h>
+ #include <linux/pagemap.h>
+ #include <linux/vmalloc.h>
+ 
+@@ -15,6 +16,7 @@
+ #include <drm/drm_gem_dma_helper.h>
+ #include <drm/drm_prime.h>
+ #include <drm/drm_vma_manager.h>
++#include <drm/rockchip_drm.h>
+ 
+ #include "rockchip_drm_drv.h"
+ #include "rockchip_drm_gem.h"
+@@ -430,6 +432,30 @@ int rockchip_gem_dumb_create(struct drm_file *file_priv,
+ 	return PTR_ERR_OR_ZERO(rk_obj);
+ }
+ 
++int rockchip_gem_create_ioctl(struct drm_device *dev, void *data,
++			      struct drm_file *file_priv)
++{
++	struct drm_rockchip_gem_create *args = data;
++	struct rockchip_gem_object *rk_obj;
++
++	if (!args->size || args->size > UINT_MAX)
++		return -EINVAL;
++
++	rk_obj = rockchip_gem_create_with_handle(file_priv, dev, args->size,
++						 &args->handle);
++
++	return PTR_ERR_OR_ZERO(rk_obj);
++}
++
++int rockchip_gem_map_offset_ioctl(struct drm_device *drm, void *data,
++				  struct drm_file *file_priv)
++{
++	struct drm_rockchip_gem_map_off *args = data;
++
++	return drm_gem_dumb_map_offset(file_priv, drm, args->handle,
++				       &args->offset);
++}
++
+ /*
+  * Allocate a sg_table for this GEM object.
+  * Note: Both the table's contents, and the sg_table itself must be freed by
+diff --git a/drivers/gpu/drm/rockchip/rockchip_drm_gem.h b/drivers/gpu/drm/rockchip/rockchip_drm_gem.h
+index cdeae36b91a1..a71b0276ab48 100644
+--- a/drivers/gpu/drm/rockchip/rockchip_drm_gem.h
++++ b/drivers/gpu/drm/rockchip/rockchip_drm_gem.h
+@@ -44,4 +44,8 @@ void rockchip_gem_free_object(struct drm_gem_object *obj);
+ int rockchip_gem_dumb_create(struct drm_file *file_priv,
+ 			     struct drm_device *dev,
+ 			     struct drm_mode_create_dumb *args);
++int rockchip_gem_create_ioctl(struct drm_device *dev, void *data,
++			      struct drm_file *file_priv);
++int rockchip_gem_map_offset_ioctl(struct drm_device *drm, void *data,
++				  struct drm_file *file_priv);
+ #endif /* _ROCKCHIP_DRM_GEM_H */

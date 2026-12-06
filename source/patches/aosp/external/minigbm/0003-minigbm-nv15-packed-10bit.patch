@@ -1,0 +1,404 @@
+From: 6xyun <6xyun@localhost>
+Subject: [PATCH] minigbm: enable rockchip backend and add NV15 packed 10-bit
+
+为「NV15 零拷贝直出」增加 minigbm/gralloc 侧的 NV15 格式支持。NV15 是
+rkvdec 输出、VOP2 Esmart 可直接扫描的 packed 10bit 4:2:0 格式，GPU 不能
+采样，因此只注册为视频解码 + scanout 用途。
+
+改动：
+- Android.bp: 为 Soong 的 minigbm platform=rockchip 增加
+  -DDRV_ROCKCHIP。产品已设置 SOONG_CONFIG_minigbm_platform := rockchip，
+  但 AOSP 没有对应 select 分支，导致 rockchip.c 被编译为空，实际使用
+  dumb_driver.c 里的 `#ifndef DRV_ROCKCHIP` 兜底后端，因此看不到 NV15；
+- rockchip_drm.h: AOSP external/libdrm 没有 Rockchip 子目录，补一个最小的
+  kernel UAPI 头（GEM create / GEM map offset），rockchip.c 改为同目录引用；
+- drv_helpers: 增加 NV15 的 biplanar 4:2:0 布局；stride 按 V4L2 的
+  v4l2_format_plane_stride() 规则计算（两个平面都是 5/4 × width），
+  保证与 rkvdec 的 bytesperline 完全一致；
+- rockchip: 注册 NV15（BO_USE_HW_VIDEO_DECODER | BO_USE_SCANOUT |
+  BO_USE_LINEAR | TEXTURE/SW usage，覆盖 CCodec 的 CPU 读写和
+  Surface 的 HW_COMPOSER 组合）；分配时按 rkvdec 的 capture 布局计算 UV 偏移，并追加
+  colmv 区；NV15 不使用通用 64 字节 stride 对齐（1920 宽会对齐成 2432，
+  与解码器的 2400 pitch 不一致）；
+- cros_gralloc: 新增厂商私有 HAL 格式 0x15F
+  (HAL_PIXEL_FORMAT_YUV420_10BIT_NV15) → DRM_FORMAT_NV15；修正 NV15 的
+  pixel_stride（按 4 像素/5 字节换算）；补齐 gralloc4 PlaneLayout 与 ARM
+  DataType 描述。
+
+不涉及 P010 语义，也不把 NV15 暴露为可被 GPU 采样的纹理格式。
+
+验证：
+- `m libgbm` / `m libminigbm_gralloc` 编译通过；
+- 设备上从 /vendor/bin 运行 `nv15_scanout_test ... gbm`，应打印
+  `minigbm backend=rockchip` 且 NV15 supported=1；stride / UV 偏移为
+  4800 / 4800×2160（3840×2160）。
+
+---
+diff --git a/Android.bp b/Android.bp
+index 71e6c62..237c27b 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -104,6 +104,7 @@ cc_defaults {
+         "intel": intel_cflags,
+         "meson": meson_cflags,
+         "msm": msm_cflags,
++        "rockchip": ["-DDRV_ROCKCHIP"],
+         "mt8186": mediatek_cflags + ["-DMTK_MT8186"],
+         "mt8188": mediatek_cflags + ["-DMTK_MT8188G"],
+         "mt8196": mediatek_cflags + ["-DMTK_MT8196"],
+diff --git a/rockchip_drm.h b/rockchip_drm.h
+new file mode 100644
+index 0000000..b0a6187
+--- /dev/null
++++ b/rockchip_drm.h
+@@ -0,0 +1,57 @@
++/*
++ * Minimal Rockchip DRM UAPI definitions used by minigbm's rockchip backend.
++ *
++ * AOSP's external/libdrm does not ship the Rockchip subdirectory, so
++ * <rockchip_drm.h> is not available on this tree. These definitions are the
++ * stable kernel UAPI (include/uapi/drm/rockchip_drm.h); keep them in sync if
++ * the kernel interface ever changes.
++ */
++
++#ifndef _ROCKCHIP_DRM_H_
++#define _ROCKCHIP_DRM_H_
++
++#include <drm.h>
++#include <drm_fourcc.h>
++
++#if defined(__cplusplus)
++extern "C" {
++#endif
++
++/*
++ * Vendor ID for the downstream/ChromeOS interim Rockchip AFBC modifier.
++ * Distribution libdrm headers do not define it; keep the upstream values
++ * (Chromium ozone: DRM_FORMAT_MOD_CHROMEOS_ROCKCHIP_AFBC =
++ * fourcc_mod_code(CHROMEOS, 1)) so minigbm can recognise older buffers.
++ */
++#ifndef DRM_FORMAT_MOD_VENDOR_CHROMEOS
++#define DRM_FORMAT_MOD_VENDOR_CHROMEOS 0xf0
++#endif
++#ifndef DRM_FORMAT_MOD_CHROMEOS_ROCKCHIP_AFBC
++#define DRM_FORMAT_MOD_CHROMEOS_ROCKCHIP_AFBC fourcc_mod_code(CHROMEOS, 1)
++#endif
++
++struct drm_rockchip_gem_create {
++	__u64 size;
++	__u32 flags;
++	__u32 handle;
++};
++
++struct drm_rockchip_gem_map_off {
++	__u32 handle;
++	__u32 pad;
++	__u64 offset;
++};
++
++#define DRM_ROCKCHIP_GEM_CREATE 0x00
++#define DRM_ROCKCHIP_GEM_MAP_OFFSET 0x01
++
++#define DRM_IOCTL_ROCKCHIP_GEM_CREATE                                                              \
++	DRM_IOWR(DRM_COMMAND_BASE + DRM_ROCKCHIP_GEM_CREATE, struct drm_rockchip_gem_create)
++#define DRM_IOCTL_ROCKCHIP_GEM_MAP_OFFSET                                                          \
++	DRM_IOWR(DRM_COMMAND_BASE + DRM_ROCKCHIP_GEM_MAP_OFFSET, struct drm_rockchip_gem_map_off)
++
++#if defined(__cplusplus)
++}
++#endif
++
++#endif /* _ROCKCHIP_DRM_H_ */
+diff --git a/cros_gralloc/cros_gralloc_arm.h b/cros_gralloc/cros_gralloc_arm.h
+index 6389714..57a1142 100644
+--- a/cros_gralloc/cros_gralloc_arm.h
++++ b/cros_gralloc/cros_gralloc_arm.h
+@@ -58,6 +58,7 @@ static ArmDataType DataTypeFromDrmPixelFormat(uint32_t pf)
+ 	case DRM_FORMAT_YVU420:
+ 	case DRM_FORMAT_YVU420_ANDROID:
+ 	case DRM_FORMAT_P010:
++	case DRM_FORMAT_NV15:
+ 		return ArmDataType::UNORM;
+ 	case DRM_FORMAT_ABGR16161616F:
+ 		return ArmDataType::SFLOAT;
+diff --git a/cros_gralloc/cros_gralloc_driver.cc b/cros_gralloc/cros_gralloc_driver.cc
+index 706dee9..ca2860a 100644
+--- a/cros_gralloc/cros_gralloc_driver.cc
++++ b/cros_gralloc/cros_gralloc_driver.cc
+@@ -329,8 +341,18 @@ int32_t cros_gralloc_driver::allocate(const struct cros_gralloc_buffer_descripto
+ 	hnd->tiling = drv_bo_get_tiling(bo);
+ 	hnd->format_modifier = drv_bo_get_format_modifier(bo);
+ 	hnd->use_flags = drv_bo_get_use_flags(bo);
+-	bytes_per_pixel = drv_bytes_per_pixel_from_format(hnd->format, 0);
+-	hnd->pixel_stride = DIV_ROUND_UP(hnd->strides[0], bytes_per_pixel);
++	if (hnd->format == DRM_FORMAT_NV15) {
++		/*
++		 * NV15 packs 4 luminance samples into 5 bytes, so the generic
++		 * "stride / bytes_per_pixel" computation is wrong. Android
++		 * exposes a pixel stride; round up so callers never see a
++		 * stride that truncates the last sample group.
++		 */
++		hnd->pixel_stride = DIV_ROUND_UP(hnd->strides[0] * 4, 5);
++	} else {
++		bytes_per_pixel = drv_bytes_per_pixel_from_format(hnd->format, 0);
++		hnd->pixel_stride = DIV_ROUND_UP(hnd->strides[0], bytes_per_pixel);
++	}
+ 	hnd->magic = cros_gralloc_magic;
+ 	hnd->droid_format = descriptor->droid_format;
+ 	hnd->usage = descriptor->droid_usage;
+diff --git a/cros_gralloc/cros_gralloc_helpers.cc b/cros_gralloc/cros_gralloc_helpers.cc
+index b18277c..4377924 100644
+--- a/cros_gralloc/cros_gralloc_helpers.cc
++++ b/cros_gralloc/cros_gralloc_helpers.cc
+@@ -84,6 +84,9 @@ uint32_t cros_gralloc_convert_format(int format)
+ 	case HAL_PIXEL_FORMAT_YCBCR_P010:
+ 		return DRM_FORMAT_P010;
+ #endif
++	/* Vendor-private packed 10-bit 4:2:0; not the same as P010. */
++	case HAL_PIXEL_FORMAT_YUV420_10BIT_NV15:
++		return DRM_FORMAT_NV15;
+ 	case HAL_PIXEL_FORMAT_DEPTH_16:
+ 		return DRM_FORMAT_DEPTH16;
+ 	case HAL_PIXEL_FORMAT_DEPTH_24:
+diff --git a/cros_gralloc/cros_gralloc_helpers.h b/cros_gralloc/cros_gralloc_helpers.h
+index ba024d7..cb83a69 100644
+--- a/cros_gralloc/cros_gralloc_helpers.h
++++ b/cros_gralloc/cros_gralloc_helpers.h
+@@ -33,6 +33,17 @@
+ 
+ #define CROS_GRALLOC_BUFFER_METADATA_MAX_NAME_SIZE 1024
+ 
++/*
++ * Vendor-private HAL pixel format for the decoder's packed 10-bit 4:2:0
++ * (DRM_FORMAT_NV15) output. Android has no standard HAL format for NV15;
++ * the vendor extension range 0x100-0x1FF is reserved for this purpose in
++ * hardware/interfaces/graphics/common/aidl/.../PixelFormat.aidl.
++ *
++ * This number is part of the contract between minigbm/gralloc, the Codec2
++ * component and drm_hwcomposer; keep all users in sync.
++ */
++#define HAL_PIXEL_FORMAT_YUV420_10BIT_NV15 0x15F
++
+ struct cros_gralloc_buffer_descriptor {
+ 	uint32_t width;
+ 	uint32_t height;
+diff --git a/cros_gralloc/gralloc0/gralloc0.cc b/cros_gralloc/gralloc0/gralloc0.cc
+index 8f97b21..0e429a9 100644
+--- a/cros_gralloc/gralloc0/gralloc0.cc
++++ b/cros_gralloc/gralloc0/gralloc0.cc
+@@ -309,8 +309,11 @@ static int gralloc0_perform(struct gralloc_module_t const *module, int op, ...)
+ 			break;
+ 
+ 		if (strides[0] != hnd->strides[0]) {
+-			uint32_t bytes_per_pixel = drv_bytes_per_pixel_from_format(hnd->format, 0);
+-			*out_stride = DIV_ROUND_UP(strides[0], bytes_per_pixel);
++			if (hnd->format == DRM_FORMAT_NV15)
++				*out_stride = DIV_ROUND_UP(strides[0] * 4, 5);
++			else
++				*out_stride = DIV_ROUND_UP(
++				    strides[0], drv_bytes_per_pixel_from_format(hnd->format, 0));
+ 		} else {
+ 			*out_stride = hnd->pixel_stride;
+ 		}
+diff --git a/cros_gralloc/gralloc4/CrosGralloc4Utils.cc b/cros_gralloc/gralloc4/CrosGralloc4Utils.cc
+index 2f22d70..e02c9f3 100644
+--- a/cros_gralloc/gralloc4/CrosGralloc4Utils.cc
++++ b/cros_gralloc/gralloc4/CrosGralloc4Utils.cc
+@@ -254,6 +254,28 @@ const std::unordered_map<uint32_t, std::vector<PlaneLayout>>& GetPlaneLayoutsMap
+                               .verticalSubsampling = 2,
+                       }}},
+ 
++                    {DRM_FORMAT_NV15,
++                     {{
++                              .components = {{.type = android::gralloc4::PlaneLayoutComponentType_Y,
++                                              .offsetInBits = 0,
++                                              .sizeInBits = 10}},
++                              .sampleIncrementInBits = 10,
++                              .horizontalSubsampling = 1,
++                              .verticalSubsampling = 1,
++                      },
++                      {
++                              .components =
++                                      {{.type = android::gralloc4::PlaneLayoutComponentType_CB,
++                                        .offsetInBits = 0,
++                                        .sizeInBits = 10},
++                                       {.type = android::gralloc4::PlaneLayoutComponentType_CR,
++                                        .offsetInBits = 10,
++                                        .sizeInBits = 10}},
++                              .sampleIncrementInBits = 20,
++                              .horizontalSubsampling = 2,
++                              .verticalSubsampling = 2,
++                      }}},
++
+                     {DRM_FORMAT_R8,
+                      {{
+                              .components = {{.type = android::gralloc4::PlaneLayoutComponentType_R,
+diff --git a/drv_helpers.c b/drv_helpers.c
+index 8ca65c1..84346cd 100644
+--- a/drv_helpers.c
++++ b/drv_helpers.c
+@@ -89,6 +89,19 @@ static const struct planar_layout biplanar_yuv_p010_layout = {
+ 	.bytes_per_pixel = { 2, 4 }
+ };
+ 
++/*
++ * NV15: 10bit 4:2:0, 2 plane, packed 4 components into 5 bytes.
++ * Luma is 4 samples per 5 bytes; chroma is 4 interleaved Cb/Cr samples
++ * (2 sample pairs) per 5 bytes. bytes_per_pixel is therefore fractional,
++ * see drv_stride_from_format().
++ */
++static const struct planar_layout biplanar_yuv_420_10bit_layout = {
++	.num_planes = 2,
++	.horizontal_subsampling = { 1, 2 },
++	.vertical_subsampling = { 1, 2 },
++	.bytes_per_pixel = { 1, 1 }
++};
++
+ // clang-format on
+ 
+ static const struct planar_layout *layout_from_format(uint32_t format)
+@@ -115,6 +128,9 @@ static const struct planar_layout *layout_from_format(uint32_t format)
+ 	case DRM_FORMAT_P010:
+ 		return &biplanar_yuv_p010_layout;
+ 
++	case DRM_FORMAT_NV15:
++		return &biplanar_yuv_420_10bit_layout;
++
+ 	case DRM_FORMAT_ABGR1555:
+ 	case DRM_FORMAT_ABGR4444:
+ 	case DRM_FORMAT_ARGB1555:
+@@ -245,7 +261,23 @@ uint32_t drv_stride_from_format(uint32_t format, uint32_t width, size_t plane)
+ 	assert(plane < layout->num_planes);
+ 
+ 	uint32_t plane_width = DIV_ROUND_UP(width, layout->horizontal_subsampling[plane]);
+-	uint32_t stride = plane_width * layout->bytes_per_pixel[plane];
++	uint32_t stride;
++
++	/*
++	 * NV15 packs 10-bit samples, so the stride is not an integral number
++	 * of bytes per sample. Plane 0 packs 4 luma samples into 5 bytes;
++	 * plane 1 packs 4 interleaved Cb/Cr samples (2 pairs) into 5 bytes.
++	 * Use exactly the same rounding as the V4L2 helper
++	 * (v4l2_format_plane_stride) so a minigbm buffer can be imported as a
++	 * decoder CAPTURE buffer without a stride mismatch.
++	 */
++	if (format == DRM_FORMAT_NV15) {
++		if (plane == 0)
++			return DIV_ROUND_UP(plane_width * 5, 4);
++		return DIV_ROUND_UP(plane_width * 5, 2);
++	}
++
++	stride = plane_width * layout->bytes_per_pixel[plane];
+ 
+ 	/*
+ 	 * The stride of Android YV12 buffers is required to be aligned to 16 bytes
+diff --git a/rockchip.c b/rockchip.c
+index c5c071e..3de1bb1 100644
+--- a/rockchip.c
++++ b/rockchip.c
+@@ -9,12 +9,12 @@
+ #include <drm_fourcc.h>
+ #include <errno.h>
+ #include <inttypes.h>
+-#include <rockchip_drm.h>
+ #include <stdio.h>
+ #include <string.h>
+ #include <sys/mman.h>
+ #include <xf86drm.h>
+ 
++#include "rockchip_drm.h"
+ #include "drv_helpers.h"
+ #include "drv_priv.h"
+ #include "util.h"
+@@ -35,6 +35,15 @@ static const uint32_t scanout_render_formats[] = { DRM_FORMAT_ABGR8888, DRM_FORM
+ static const uint32_t texture_only_formats[] = { DRM_FORMAT_NV12, DRM_FORMAT_YVU420,
+ 						 DRM_FORMAT_YVU420_ANDROID };
+ 
++/*
++ * NV15 is the decoder's native packed 10-bit 4:2:0 output. It is produced by
++ * the video decoder and scanned out by VOP2. Android's HW_COMPOSER gralloc
++ * usage maps to BO_USE_SCANOUT | BO_USE_TEXTURE, so TEXTURE must be accepted
++ * for BufferQueue allocation to succeed; the GPU must still never be chosen to
++ * sample NV15 (DRM HWC keeps it on a VOP2 overlay or falls back to RGA).
++ */
++static const uint32_t video_scanout_formats[] = { DRM_FORMAT_NV15 };
++
+ static int afbc_bo_from_format(struct bo *bo, uint32_t width, uint32_t height, uint32_t format,
+ 			       uint64_t modifier)
+ {
+@@ -100,6 +109,11 @@ static int rockchip_init(struct driver *drv)
+ 			       BO_USE_CAMERA_READ | BO_USE_CAMERA_WRITE | BO_USE_SCANOUT |
+ 				   BO_USE_HW_VIDEO_DECODER | BO_USE_HW_VIDEO_ENCODER);
+ 
++	drv_add_combinations(drv, video_scanout_formats, ARRAY_SIZE(video_scanout_formats),
++			     &metadata, BO_USE_HW_VIDEO_DECODER | BO_USE_SCANOUT | BO_USE_LINEAR |
++				   BO_USE_TEXTURE | BO_USE_SW_READ_OFTEN | BO_USE_SW_WRITE_OFTEN |
++				   BO_USE_SW_READ_RARELY | BO_USE_SW_WRITE_RARELY);
++
+ 	drv_modify_linear_combinations(drv);
+ 	/*
+ 	 * R8 format is used for Android's HAL_PIXEL_FORMAT_BLOB and is used for JPEG snapshots
+@@ -128,7 +142,25 @@ static int rockchip_bo_create_with_modifiers(struct bo *bo, uint32_t width, uint
+ 	else
+ 		afbc_modifier = 0;
+ 
+-	if (format == DRM_FORMAT_NV12) {
++	if (format == DRM_FORMAT_NV15) {
++		/*
++		 * Match the rkvdec/V4L2 capture layout exactly:
++		 *   bytesperline = ALIGN(width, 4) * 5 / 4  (both planes)
++		 *   plane 1 offset = bytesperline * height
++		 *   sizeimage     += colmv (128 bytes per 16x16 block)
++		 * Do NOT apply any extra stride/height alignment here: the driver's
++		 * capture format is authoritative. For a 3840x2160 HEVC stream this
++		 * kernel reports bytesperline=4800 and height=2160; aligning height
++		 * to 64 (2176) would move the UV plane past where the decoder writes.
++		 */
++		uint32_t aligned_width = ALIGN(width, 4);
++		uint32_t stride = aligned_width / 4 * 5;
++		uint32_t w_mbs = DIV_ROUND_UP(width, 16);
++		uint32_t h_mbs = DIV_ROUND_UP(height, 16);
++
++		drv_bo_from_format(bo, stride, 1, height, format);
++		bo->meta.total_size += w_mbs * h_mbs * 128;
++	} else if (format == DRM_FORMAT_NV12) {
+ 		uint32_t w_mbs = DIV_ROUND_UP(width, 16);
+ 		uint32_t h_mbs = DIV_ROUND_UP(height, 16);
+ 
+@@ -173,7 +205,7 @@ static int rockchip_bo_create_with_modifiers(struct bo *bo, uint32_t width, uint
+ 
+ 	if (ret) {
+ 		drv_loge("DRM_IOCTL_ROCKCHIP_GEM_CREATE failed (size=%" PRIu64 ")\n",
+-			 gem_create.size);
++			 (uint64_t)gem_create.size);
+ 		return -errno;
+ 	}
+ 
+@@ -194,7 +226,7 @@ static void *rockchip_bo_map(struct bo *bo, struct vma *vma, uint32_t map_flags)
+ {
+ 	int ret;
+ 	struct rockchip_private_map_data *priv;
+-	struct drm_rockchip_gem_map_off gem_map = { 0 };
++	struct drm_mode_map_dumb gem_map = { 0 };
+ 	void *addr = NULL;
+ 
+ 	/* We can only map buffers created with SW access flags, which should
+@@ -203,10 +235,16 @@ static void *rockchip_bo_map(struct bo *bo, struct vma *vma, uint32_t map_flags)
+ 	    bo->meta.format_modifier == DRM_FORMAT_MOD_ROCKCHIP_AFBC)
+ 		return MAP_FAILED;
+ 
++	/*
++	 * Use the generic dumb map offset ioctl: it works for every shmem GEM
++	 * object, including buffers imported via PRIME in another process.
++	 * The Rockchip-specific MAP_OFFSET ioctl is not strictly needed for
++	 * mmap and has proven unreliable for imported handles.
++	 */
+ 	gem_map.handle = bo->handle.u32;
+-	ret = drmIoctl(bo->drv->fd, DRM_IOCTL_ROCKCHIP_GEM_MAP_OFFSET, &gem_map);
++	ret = drmIoctl(bo->drv->fd, DRM_IOCTL_MODE_MAP_DUMB, &gem_map);
+ 	if (ret) {
+-		drv_loge("DRM_IOCTL_ROCKCHIP_GEM_MAP_OFFSET failed\n");
++		drv_loge("DRM_IOCTL_MODE_MAP_DUMB failed\n");
+ 		return MAP_FAILED;
+ 	}
+ 

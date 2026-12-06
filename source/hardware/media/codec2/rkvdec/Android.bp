@@ -50,6 +50,30 @@ cc_binary {
     ],
 }
 
+// Phase 1 闭环测试：rkvdec 解码 -> minigbm NV15 -> VOP2 直接扫描。
+// 只在开发时手动构建/推送，不进入产品镜像。
+cc_binary {
+    name: "nv15_decode_scanout_test",
+    vendor: true,
+    compile_multilib: "64",
+    srcs: [
+        "shim/test/nv15_decode_scanout_test.c",
+    ],
+    local_include_dirs: ["shim/include"],
+    static_libs: [
+        "librkvdec_shim",
+    ],
+    shared_libs: [
+        "libdrm",
+        "libgbm",
+        "liblog",
+    ],
+    cflags: [
+        "-Wall",
+        "-Werror",
+    ],
+}
+
 // Codec2 解码组件（c2.rkvdec.avc.decoder / c2.rkvdec.hevc.decoder）。
 cc_library_shared {
     name: "librkvdec_c2",

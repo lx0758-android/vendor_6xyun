@@ -48,6 +48,8 @@ constexpr uint32_t kMaxWidth = 4096;
 constexpr uint32_t kMaxHeight = 2304;
 constexpr uint32_t kMinInputBytes = 4;
 constexpr uint32_t kDefaultOutputDelay = 8;
+// 与 minigbm 补丁 0003 的 HAL_PIXEL_FORMAT_YUV420_10BIT_NV15 保持一致。
+constexpr uint32_t kHalPixelFormatNv15 = 0x15F;
 
 // /dev/dma_heap/system 的 ioctl。直接本地定义，避免依赖内核 uapi 头版本。
 struct DmaHeapAllocationData {
@@ -63,12 +65,14 @@ constexpr unsigned long kDmaHeapIoctlAlloc =
 
 class RkvdecC2Decoder::IntfImpl : public SimpleInterface<void>::BaseParams {
 public:
-    IntfImpl(const std::shared_ptr<C2ReflectorHelper>& helper, const char* name, bool hevc)
+    IntfImpl(const std::shared_ptr<C2ReflectorHelper>& helper, const char* name, bool hevc,
+             bool main10)
         : SimpleInterface<void>::BaseParams(helper, name, C2Component::KIND_DECODER,
                                             C2Component::DOMAIN_VIDEO,
                                             hevc ? MEDIA_MIMETYPE_VIDEO_HEVC
                                                  : MEDIA_MIMETYPE_VIDEO_AVC),
-          mHevc(hevc) {
+          mHevc(hevc),
+          mMain10(main10) {
         noPrivateBuffers();
         noInputReferences();
         noOutputReferences();
@@ -107,7 +111,27 @@ public:
         // profile/level 必须是可枚举的 oneOf：如果只写 any()，
         // Codec2InfoBuilder 拿不到能力列表，MediaCodecList 会认为组件
         // 不支持请求的 profile/level，从而回退到软件解码器。
-        if (hevc) {
+        if (hevc && main10) {
+            addParameter(DefineParam(mProfileLevel, C2_PARAMKEY_PROFILE_LEVEL)
+                                 .withDefault(new C2StreamProfileLevelInfo::input(
+                                         0u, C2Config::PROFILE_HEVC_MAIN_10,
+                                         C2Config::LEVEL_HEVC_MAIN_5_1))
+                                 .withFields(
+                                         {C2F(mProfileLevel, profile).oneOf(
+                                                  {C2Config::PROFILE_HEVC_MAIN_10}),
+                                          C2F(mProfileLevel, level).oneOf(
+                                                  {C2Config::LEVEL_HEVC_MAIN_1,
+                                                   C2Config::LEVEL_HEVC_MAIN_2,
+                                                   C2Config::LEVEL_HEVC_MAIN_2_1,
+                                                   C2Config::LEVEL_HEVC_MAIN_3,
+                                                   C2Config::LEVEL_HEVC_MAIN_3_1,
+                                                   C2Config::LEVEL_HEVC_MAIN_4,
+                                                   C2Config::LEVEL_HEVC_MAIN_4_1,
+                                                   C2Config::LEVEL_HEVC_MAIN_5,
+                                                   C2Config::LEVEL_HEVC_MAIN_5_1})})
+                                 .withSetter(ProfileLevelSetter, mSize)
+                                 .build());
+        } else if (hevc) {
             addParameter(DefineParam(mProfileLevel, C2_PARAMKEY_PROFILE_LEVEL)
                                  .withDefault(new C2StreamProfileLevelInfo::input(
                                          0u, C2Config::PROFILE_HEVC_MAIN,
@@ -115,7 +139,6 @@ public:
                                  .withFields(
                                          {C2F(mProfileLevel, profile).oneOf(
                                                   {C2Config::PROFILE_HEVC_MAIN,
-                                                   C2Config::PROFILE_HEVC_MAIN_10,
                                                    C2Config::PROFILE_HEVC_MAIN_STILL}),
                                           C2F(mProfileLevel, level).oneOf(
                                                   {C2Config::LEVEL_HEVC_MAIN_1,
@@ -173,11 +196,13 @@ public:
 
         addParameter(DefineParam(mPixelFormat, C2_PARAMKEY_PIXEL_FORMAT)
                              .withConstValue(new C2StreamPixelFormatInfo::output(
-                                     0u, HAL_PIXEL_FORMAT_YV12))
+                                     0u, main10 ? kHalPixelFormatNv15
+                                                : HAL_PIXEL_FORMAT_YCbCr_420_888))
                              .build());
     }
 
     bool isHevc() const { return mHevc; }
+    bool isMain10() const { return mMain10; }
 
     static C2R SizeSetter(bool /*mayBlock*/,
                           const C2P<C2StreamPictureSizeInfo::output>& oldMe,
@@ -218,6 +243,7 @@ public:
     }
 
     bool mHevc;
+    bool mMain10;
     std::shared_ptr<C2StreamPictureSizeInfo::output> mSize;
     std::shared_ptr<C2StreamMaxPictureSizeTuning::output> mMaxSize;
     std::shared_ptr<C2StreamProfileLevelInfo::input> mProfileLevel;
@@ -231,6 +257,9 @@ RkvdecC2Decoder::RkvdecC2Decoder(const char* name, c2_node_id_t id,
       mIntf(intfImpl),
       mDecoder(nullptr),
       mIsHevc(intfImpl->isHevc()),
+      mMain10(intfImpl->isMain10()),
+      mDirectHalFormat(intfImpl->isMain10() ? kHalPixelFormatNv15
+                                           : HAL_PIXEL_FORMAT_YCbCr_420_888),
       mSignalledError(false),
       mSignalledEos(false),
       mCurrentIndex(0),
@@ -244,6 +273,8 @@ RkvdecC2Decoder::RkvdecC2Decoder(const char* name, c2_node_id_t id,
       mProfileMapNs(0),
       mProfileCopyMaxNs(0),
       mProfileWaitNs(0),
+      mProfileLatencyNs(0),
+      mProfileLatencyMaxNs(0),
       mOutCount(0),
       mFinishCount(0),
       mFinishApplied(0),
@@ -254,7 +285,12 @@ RkvdecC2Decoder::RkvdecC2Decoder(const char* name, c2_node_id_t id,
       mCopyInFlight(0),
       mCopyStop(false),
       mCopyAbort(false),
-      mDmaHeapFd(-1) {}
+      mDmaHeapFd(-1),
+      mDirect(property_get_bool("debug.rkvdec.c2.direct", true)),
+      mNextExternalToken(1),
+      mDirectFrames(0),
+      mDirectSizeLogged(false),
+      mDirectLayoutLogged(false) {}
 
 RkvdecC2Decoder::~RkvdecC2Decoder() {
     destroyDecoder();
@@ -267,6 +303,90 @@ RkvdecC2Decoder::~RkvdecC2Decoder() {
 int RkvdecC2Decoder::AllocDmabufThunk(void* user, uint32_t width, uint32_t height,
                                       uint32_t size) {
     return static_cast<RkvdecC2Decoder*>(user)->allocDmabuf(width, height, size);
+}
+
+int RkvdecC2Decoder::AllocExternalThunk(void* user, uint32_t width, uint32_t height,
+                                        uint32_t size, uint64_t* token) {
+    return static_cast<RkvdecC2Decoder*>(user)->allocExternal(width, height, size, token);
+}
+
+void RkvdecC2Decoder::FreeExternalThunk(void* user, uint64_t token) {
+    static_cast<RkvdecC2Decoder*>(user)->freeExternal(token);
+}
+
+int RkvdecC2Decoder::allocExternal(uint32_t width, uint32_t height, uint32_t size,
+                                   uint64_t* token) {
+    if (!mPool) {
+        return -1;
+    }
+    C2MemoryUsage usage = {C2MemoryUsage::CPU_READ, C2MemoryUsage::CPU_WRITE};
+    std::shared_ptr<C2GraphicBlock> block;
+    c2_status_t err =
+            mPool->fetchGraphicBlock(width, height, mDirectHalFormat, usage, &block);
+    if (err != C2_OK || !block) {
+        ALOGW("direct fetchGraphicBlock(%ux%u fmt=0x%x) failed: %d", width, height,
+              mDirectHalFormat, err);
+        return -1;
+    }
+
+    uint32_t bw = 0, bh = 0, fmt = 0, stride = 0;
+    uint64_t blockUsage = 0;
+    if (!ExtractMetadataFromCodec2GrallocHandle(block->handle(), &bw, &bh, &fmt, &blockUsage,
+                                                &stride) ||
+        fmt != mDirectHalFormat) {
+        ALOGW("direct block format mismatch: fmt=0x%x (want 0x%x)", fmt, mDirectHalFormat);
+        return -1;
+    }
+
+    native_handle_t* nh = UnwrapNativeCodec2GrallocHandle(block->handle());
+    if (nh == nullptr || nh->numFds < 1) {
+        ALOGW("direct block has no gralloc fd");
+        if (nh != nullptr) {
+            native_handle_delete(nh);
+        }
+        return -1;
+    }
+    const int dmabufFd = dup(nh->data[0]);
+    native_handle_delete(nh);
+    if (dmabufFd < 0) {
+        ALOGE("dup direct block fd failed: %s", strerror(errno));
+        return -1;
+    }
+
+    // 注意：allocator 的 size 参数带 256KB 余量，minigbm 按 CTB/colmv 精确
+    // 分配后可能比它小；vb2 校验用的是 dma-buf 真实大小，shim 会自行 lseek。
+    // 这里只做日志，不按提示值拒绝。
+    const off_t actual = lseek(dmabufFd, 0, SEEK_END);
+    if (actual > 0 && ((uint64_t)actual < size || !mDirectSizeLogged)) {
+        mDirectSizeLogged = true;
+        ALOGI("direct NV15 block size: actual=%lld hint=%u", (long long)actual, size);
+    }
+
+    const uint64_t id = mNextExternalToken++;
+    {
+        std::lock_guard<std::mutex> lk(mExternalLock);
+        mExternalBlocks[id] = block;
+    }
+    *token = id;
+    return dmabufFd;
+}
+
+void RkvdecC2Decoder::freeExternal(uint64_t token) {
+    std::lock_guard<std::mutex> lk(mExternalLock);
+    mExternalBlocks.erase(token);
+}
+
+std::shared_ptr<C2GraphicBlock> RkvdecC2Decoder::takeExternalBlock(uint64_t token) {
+    std::lock_guard<std::mutex> lk(mExternalLock);
+    auto it = mExternalBlocks.find(token);
+    return it == mExternalBlocks.end() ? nullptr : it->second;
+}
+
+void RkvdecC2Decoder::finishDirectFrame(uint64_t frameIndex, uint64_t timestamp,
+                                        const std::shared_ptr<C2GraphicBlock>& block,
+                                        uint32_t width, uint32_t height) {
+    mDirectFrames++;
+    finishPendingWork(frameIndex, timestamp, block, width, height);
 }
 
 int RkvdecC2Decoder::allocDmabuf(uint32_t width, uint32_t height, uint32_t size) {
@@ -299,6 +419,12 @@ c2_status_t RkvdecC2Decoder::createDecoder() {
     // capture buffer 由 dma-heap(system) 分配：用户态拿到 cached 映射，
     // 避免 vb2 MMAP 的 non-cacheable 映射（1080p 每帧读 3MB 要 24ms）。
     rkvdec_set_dmabuf_allocator(mDecoder, &RkvdecC2Decoder::AllocDmabufThunk, this);
+    if (mDirect) {
+        rkvdec_set_external_allocator(mDecoder, &RkvdecC2Decoder::AllocExternalThunk,
+                                      &RkvdecC2Decoder::FreeExternalThunk, this);
+        ALOGI("zero-copy direct scanout enabled (external C2 blocks, fmt=0x%x)",
+              mDirectHalFormat);
+    }
     const int skipVerify = property_get_bool("debug.rkvdec.c2.skip_verify", 0);
     rkvdec_set_skip_verify(mDecoder, skipVerify);
     if (skipVerify) {
@@ -310,7 +436,9 @@ c2_status_t RkvdecC2Decoder::createDecoder() {
     if (rgaDisabled) {
         ALOGI("RGA copy disabled by debug.rkvdec.c2.rga");
     }
-    startCopyWorker();
+    if (!mDirect) {
+        startCopyWorker();
+    }
     return C2_OK;
 }
 
@@ -320,6 +448,10 @@ void RkvdecC2Decoder::destroyDecoder() {
     if (mDecoder) {
         rkvdec_destroy(mDecoder);
         mDecoder = nullptr;
+    }
+    {
+        std::lock_guard<std::mutex> lk(mExternalLock);
+        mExternalBlocks.clear();
     }
 }
 
@@ -336,6 +468,8 @@ c2_status_t RkvdecC2Decoder::onInit() {
     mProfileMapNs = 0;
     mProfileCopyMaxNs = 0;
     mProfileWaitNs = 0;
+    mProfileLatencyNs = 0;
+    mProfileLatencyMaxNs = 0;
     mOutCount = 0;
     mFinishCount = 0;
     mFinishApplied = 0;
@@ -752,6 +886,79 @@ void RkvdecC2Decoder::pumpOutput(const std::shared_ptr<C2BlockPool>& pool) {
             break;
         }
 
+        // Phase 2 零拷贝：CAPTURE 块就是 Surface 的 GraphicBlock，直接交付。
+        if (mDirect && (info.fourcc == fourccNv15 || info.fourcc == fourccNv12) &&
+            info.buffer_token != 0) {
+            auto it = mPending.find(info.timestamp);
+            if (it == mPending.end()) {
+                ALOGW("no pending work for direct timestamp %" PRIu64, info.timestamp);
+                rkvdec_drop_frame(mDecoder);
+                continue;
+            }
+            PendingWork pending = it->second;
+            mPending.erase(it);
+            std::shared_ptr<C2GraphicBlock> block = takeExternalBlock(info.buffer_token);
+            if (!block) {
+                ALOGE("direct frame token %" PRIu64 " has no block", info.buffer_token);
+                rkvdec_drop_frame(mDecoder);
+                mSignalledError = true;
+                break;
+            }
+            if (!mDirectLayoutLogged) {
+                mDirectLayoutLogged = true;
+                ALOGI("direct frame layout: bytesperline=%u coded_height=%u block=%ux%u",
+                      info.bytesperline, info.coded_height, (uint32_t)block->width(),
+                      (uint32_t)block->height());
+            }
+            // 释放解码器的显示引用；DPB 若仍引用同一缓冲，free 回调不会触发。
+            rkvdec_drop_frame(mDecoder);
+            finishDirectFrame(pending.frameIndex, info.timestamp, block, info.width, info.height);
+            if (mProfileEnabled) {
+                mProfileFrames++;
+                mOutCount++;
+                mProfileNextNs += tNext1 - tNext0;
+                mProfileWaitNs += info.wait_ns;
+                const uint64_t latency = nowNs() - pending.enqueueNs;
+                mProfileLatencyNs += latency;
+                if (latency > mProfileLatencyMaxNs) {
+                    mProfileLatencyMaxNs = latency;
+                }
+                const uint64_t now = nowNs();
+                if (mProfileWindowStartNs == 0) {
+                    mProfileWindowStartNs = now;
+                } else if (mProfileFrames % 60 == 0) {
+                    const double n = (double)mProfileFrames;
+                    const double fps = n * 1e9 / (double)(now - mProfileWindowStartNs);
+                    uint64_t queueDecodeNs = 0;
+                    uint64_t queuePumpNs = 0;
+                    rkvdec_get_queue_timing(mDecoder, &queueDecodeNs, &queuePumpNs);
+                    rkvdec_reset_queue_timing(mDecoder);
+                    ALOGI("profile direct %ux%u fmt=0x%x frames=%" PRIu64
+                          " fps=%.1f submit=%.2fms pump=%.2fms next=%.2fms wait=%.2fms "
+                          "latency=%.2f/%.2fms",
+                          info.width, info.height, info.fourcc, mProfileFrames, fps,
+                          (double)queueDecodeNs / n / 1e6, (double)queuePumpNs / n / 1e6,
+                          (double)mProfileNextNs / n / 1e6, (double)mProfileWaitNs / n / 1e6,
+                          (double)mProfileLatencyNs / n / 1e6,
+                          (double)mProfileLatencyMaxNs / 1e6);
+                    mProfileFrames = 0;
+                    mProfileNextNs = 0;
+                    mProfileWaitNs = 0;
+                    mProfileLatencyNs = 0;
+                    mProfileLatencyMaxNs = 0;
+                    mProfileWindowStartNs = now;
+                }
+            }
+            continue;
+        }
+
+        if (mDirect) {
+            ALOGE("direct mode but frame has no external token (fourcc=0x%x)", info.fourcc);
+            rkvdec_drop_frame(mDecoder);
+            mSignalledError = true;
+            break;
+        }
+
         std::shared_ptr<C2GraphicBlock> block;
         C2MemoryUsage usage = {C2MemoryUsage::CPU_READ, C2MemoryUsage::CPU_WRITE};
         c2_status_t err = pool->fetchGraphicBlock(info.width, info.height, HAL_PIXEL_FORMAT_YV12,
@@ -864,6 +1071,10 @@ void RkvdecC2Decoder::process(const std::unique_ptr<C2Work>& work,
     work->result = C2_OK;
     work->workletsProcessed = 0u;
     work->worklets.front()->output.flags = work->input.flags;
+    // direct 模式下 allocator 在 rkvdec_queue() 内部取块，必须先有 pool。
+    if (pool) {
+        mPool = pool;
+    }
 
     if (mSignalledError) {
         work->result = C2_CORRUPTED;
@@ -926,7 +1137,7 @@ void RkvdecC2Decoder::process(const std::unique_ptr<C2Work>& work,
     if (mProfileEnabled && mPending.find(timestamp) != mPending.end()) {
         ALOGW("duplicate pending timestamp %" PRIu64, timestamp);
     }
-    mPending[timestamp] = PendingWork{frameIndex, eos};
+    mPending[timestamp] = PendingWork{frameIndex, eos, nowNs()};
 
     pumpOutput(pool);
 
@@ -983,8 +1194,9 @@ namespace {
 class RkvdecC2DecoderFactory : public C2ComponentFactory {
 public:
     RkvdecC2DecoderFactory(const std::string& name,
-                           std::shared_ptr<C2ReflectorHelper> helper, bool hevc)
-        : mName(name), mHelper(std::move(helper)), mHevc(hevc) {}
+                           std::shared_ptr<C2ReflectorHelper> helper, bool hevc,
+                           bool main10)
+        : mName(name), mHelper(std::move(helper)), mHevc(hevc), mMain10(main10) {}
 
     c2_status_t createComponent(c2_node_id_t id,
                                 std::shared_ptr<C2Component>* const component,
@@ -992,7 +1204,7 @@ public:
         *component = std::shared_ptr<C2Component>(
                 new RkvdecC2Decoder(mName.c_str(), id,
                                     std::make_shared<RkvdecC2Decoder::IntfImpl>(
-                                            mHelper, mName.c_str(), mHevc)),
+                                            mHelper, mName.c_str(), mHevc, mMain10)),
                 deleter);
         return C2_OK;
     }
@@ -1004,7 +1216,7 @@ public:
                 new SimpleInterface<RkvdecC2Decoder::IntfImpl>(
                         mName.c_str(), id,
                         std::make_shared<RkvdecC2Decoder::IntfImpl>(
-                                mHelper, mName.c_str(), mHevc)),
+                                mHelper, mName.c_str(), mHevc, mMain10)),
                 deleter);
         return C2_OK;
     }
@@ -1015,18 +1227,24 @@ private:
     std::string mName;
     std::shared_ptr<C2ReflectorHelper> mHelper;
     bool mHevc;
+    bool mMain10;
 };
 
 }  // namespace
 
 std::unique_ptr<C2ComponentFactory> CreateRkvdecAvcDecoderFactory(
         const std::string& name, std::shared_ptr<C2ReflectorHelper> helper) {
-    return std::make_unique<RkvdecC2DecoderFactory>(name, std::move(helper), false);
+    return std::make_unique<RkvdecC2DecoderFactory>(name, std::move(helper), false, false);
 }
 
 std::unique_ptr<C2ComponentFactory> CreateRkvdecHevcDecoderFactory(
         const std::string& name, std::shared_ptr<C2ReflectorHelper> helper) {
-    return std::make_unique<RkvdecC2DecoderFactory>(name, std::move(helper), true);
+    return std::make_unique<RkvdecC2DecoderFactory>(name, std::move(helper), true, false);
+}
+
+std::unique_ptr<C2ComponentFactory> CreateRkvdecHevcMain10DecoderFactory(
+        const std::string& name, std::shared_ptr<C2ReflectorHelper> helper) {
+    return std::make_unique<RkvdecC2DecoderFactory>(name, std::move(helper), true, true);
 }
 
 }  // namespace android

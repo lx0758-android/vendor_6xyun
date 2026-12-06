@@ -55,6 +55,13 @@ pub struct RkvdecFrameInfo {
     pub timestamp: u64,
     /// 从进入 next_frame 到拿到一帧（推进解码 + 等硬件）的耗时。
     pub wait_ns: u64,
+    /// 该帧底层 dma-buf 的 fd（借用，有效期到 drop_frame/frame_copy）。
+    /// 用于把解码输出直接交给 KMS/HWC，验证零拷贝直出。
+    pub dmabuf_fd: i32,
+    /// 外部 CAPTURE token；0 表示内部分配。
+    pub buffer_token: u64,
+    pub bytesperline: u32,
+    pub coded_height: u32,
 }
 
 /// 目标平面（YV12 的 Y / U / V）。
@@ -124,12 +131,35 @@ impl Drop for FdPool {
     }
 }
 
+/// dma-buf fd 的归还方式。
+#[derive(Debug)]
+enum FdOwner {
+    /// 内部分配：drop 时还回 FdPool（按分配提示 size 复用）。
+    Pool { pool: Arc<FdPool>, pool_size: u32 },
+    /// 外部（C2 Surface）：drop 时通知调用方释放 GraphicBlock。
+    External {
+        token: u64,
+        free: unsafe extern "C" fn(*mut std::ffi::c_void, u64),
+        user: usize,
+    },
+}
+
 /// 带归还语义的 dma-buf 源：drop 时把 fd 还回池子，而不是关闭。
 #[derive(Debug)]
 struct PooledFd {
     file: Option<File>,
+    /// 实际 dma-buf 大小（vb2 的 attach 检查用这个值）。
     size: u64,
-    pool: Arc<FdPool>,
+    owner: FdOwner,
+}
+
+impl PooledFd {
+    fn token(&self) -> u64 {
+        match self.owner {
+            FdOwner::External { token, .. } => token,
+            FdOwner::Pool { .. } => 0,
+        }
+    }
 }
 
 impl AsRawFd for PooledFd {
@@ -159,7 +189,17 @@ impl DmaBufSource for PooledFd {
 impl Drop for PooledFd {
     fn drop(&mut self) {
         if let Some(file) = self.file.take() {
-            self.pool.put(file.into_raw_fd(), self.size as u32);
+            let fd = file.into_raw_fd();
+            match self.owner {
+                FdOwner::Pool { ref pool, pool_size } => pool.put(fd, pool_size),
+                FdOwner::External { token, free, user } => {
+                    // 关闭我们持有的 fd；GraphicBlock 的生命周期由回调方负责。
+                    unsafe {
+                        nix::libc::close(fd);
+                        free(user as *mut std::ffi::c_void, token);
+                    }
+                }
+            }
         }
     }
 }
@@ -190,6 +230,12 @@ pub struct RkvdecDecoder {
     // buffer 给驱动写，返回 fd；失败返回负数。
     alloc: Option<unsafe extern "C" fn(*mut std::ffi::c_void, u32, u32, u32) -> i32>,
     alloc_user: *mut std::ffi::c_void,
+    /// 外部 CAPTURE 分配（C2 Surface GraphicBlock），优先于 alloc。
+    ext_alloc: Option<
+        unsafe extern "C" fn(*mut std::ffi::c_void, u32, u32, u32, *mut u64) -> i32,
+    >,
+    ext_free: Option<unsafe extern "C" fn(*mut std::ffi::c_void, u64)>,
+    ext_user: usize,
     /// RGA 直写会话（几何变化时重建）；失败后置 `rga_failed` 永久回退 CPU。
     rga: Option<rga::Rga>,
     rga_failed: bool,
@@ -265,6 +311,9 @@ pub extern "C" fn rkvdec_create(codec: u32) -> *mut RkvdecDecoder {
         display_height: 0,
         alloc: None,
         alloc_user: std::ptr::null_mut(),
+        ext_alloc: None,
+        ext_free: None,
+        ext_user: 0,
         rga: None,
         rga_failed: false,
         rga_verified: false,
@@ -380,11 +429,14 @@ impl RkvdecDecoder {
         }
     }
 
-    fn alloc_cb(&self) -> impl FnMut() -> Option<Frame> + 'static {
+    fn alloc_cb(&self, alloc_failed: Rc<Cell<bool>>) -> impl FnMut() -> Option<Frame> + 'static {
         // 只捕获 Rc/函数指针，不借用 self，避免与 decoder 的可变借用冲突。
         let resolution = self.resolution.clone();
         let alloc = self.alloc;
         let alloc_user = self.alloc_user;
+        let ext_alloc = self.ext_alloc;
+        let ext_free = self.ext_free;
+        let ext_user = self.ext_user;
         let alloc_count = self.alloc_count.clone();
         let fd_pool = self.fd_pool.clone();
         move || {
@@ -393,34 +445,67 @@ impl RkvdecDecoder {
                 (r.width, r.height)
             };
             if width == 0 || height == 0 {
+                alloc_failed.set(true);
                 return None;
             }
             let size = dmabuf_size(width, height);
+
+            let make_frame = |fd: RawFd, owner: FdOwner| -> Option<Frame> {
+                // allocator 可能分配的比请求的 size 大或小（例如 minigbm 会按
+                // CTB 对齐并精确计算 colmv，不含这里的 256KB 余量）。vb2 的
+                // vb2_dc_attach_dmabuf() 会检查 dma-buf 真实大小是否 >= 传入的
+                // length，因此这里必须用 lseek 读到的实际大小，而不是提示值。
+                let actual = unsafe { nix::libc::lseek(fd, 0, nix::libc::SEEK_END) };
+                let frame_size = if actual > 0 { actual as usize } else { size as usize };
+                let handle = DmaBufHandle(PooledFd {
+                    // SAFETY: fd 由 allocator 或池子移交所有权。
+                    file: Some(unsafe { File::from_raw_fd(fd) }),
+                    size: frame_size as u64,
+                    owner,
+                });
+                Some(Frame::new(
+                    handle,
+                    frame_size,
+                    Fourcc::from(b"NV12"),
+                    resolution.get(),
+                ))
+            };
+
+            // 优先用外部（C2 Surface）缓冲；失败再回退内部分配。
+            if let (Some(ext_alloc), Some(ext_free)) = (ext_alloc, ext_free) {
+                let mut token: u64 = 0;
+                let fd = unsafe { ext_alloc(ext_user as *mut std::ffi::c_void, width, height, size, &mut token) };
+                if fd >= 0 {
+                    return make_frame(
+                        fd,
+                        FdOwner::External {
+                            token,
+                            free: ext_free,
+                            user: ext_user,
+                        },
+                    );
+                }
+            }
+
             // 优先复用已经彻底释放的 buffer（DPB/显示都不再引用）。
             let fd = match fd_pool.take(size) {
                 Some(fd) => fd,
                 None => {
-                    let alloc = alloc?;
+                    let Some(alloc) = alloc else {
+                        alloc_failed.set(true);
+                        return None;
+                    };
                     let fd = unsafe { alloc(alloc_user, width, height, size) };
                     if fd < 0 {
+                        alloc_failed.set(true);
                         return None;
                     }
                     alloc_count.set(alloc_count.get() + 1);
                     fd
                 }
             };
-            let handle = DmaBufHandle(PooledFd {
-                // SAFETY: fd 由 allocator 或池子移交所有权。
-                file: Some(unsafe { File::from_raw_fd(fd) }),
-                size: size as u64,
-                pool: fd_pool.clone(),
-            });
-            Some(Frame::new(
-                handle,
-                size as usize,
-                Fourcc::from(b"NV12"),
-                resolution.get(),
-            ))
+
+            make_frame(fd, FdOwner::Pool { pool: fd_pool.clone(), pool_size: size })
         }
     }
 
@@ -430,7 +515,8 @@ impl RkvdecDecoder {
         // decode 之前把分辨率同步给 alloc_cb。
         self.sync_resolution();
 
-        let mut alloc = self.alloc_cb();
+        let alloc_failed = Rc::new(Cell::new(false));
+        let mut alloc = self.alloc_cb(alloc_failed.clone());
         loop {
             match self.decoder.decode(timestamp, nalu, &mut alloc) {
                 Ok(_) => return STATUS_OK,
@@ -439,11 +525,19 @@ impl RkvdecDecoder {
                 }
                 Err(DecodeError::NotEnoughOutputBuffers(_)) => {
                     self.pump_events();
+                    if alloc_failed.get() {
+                        // 分配器已经没有可用 buffer：不要继续重试，把控制权
+                        // 交回调用方，先 drain ready 队列再继续。
+                        return STATUS_TRY_AGAIN;
+                    }
                     if self.ready.is_empty() {
                         return STATUS_TRY_AGAIN;
                     }
                 }
-                Err(_) => return STATUS_ERROR,
+                Err(e) => {
+                    eprintln!("rkvdec: decode error: {e:?}");
+                    return STATUS_ERROR;
+                }
             }
         }
     }
@@ -498,6 +592,25 @@ pub unsafe extern "C" fn rkvdec_set_dmabuf_allocator(
     let decoder = &mut *decoder;
     decoder.alloc = alloc;
     decoder.alloc_user = user;
+}
+
+/// 注册外部 CAPTURE 分配器（C2 Surface GraphicBlock 零拷贝路径）。
+#[no_mangle]
+pub unsafe extern "C" fn rkvdec_set_external_allocator(
+    decoder: *mut RkvdecDecoder,
+    alloc: Option<
+        unsafe extern "C" fn(*mut std::ffi::c_void, u32, u32, u32, *mut u64) -> i32,
+    >,
+    free_cb: Option<unsafe extern "C" fn(*mut std::ffi::c_void, u64)>,
+    user: *mut std::ffi::c_void,
+) {
+    if decoder.is_null() {
+        return;
+    }
+    let decoder = &mut *decoder;
+    decoder.ext_alloc = alloc;
+    decoder.ext_free = free_cb;
+    decoder.ext_user = user as usize;
 }
 
 /// 提交一个 Annex-B access unit。数据会被复制到内部队列。
@@ -576,6 +689,10 @@ pub unsafe extern "C" fn rkvdec_next_frame(
     (*info).fourcc = u32::from(frame.fourcc());
     (*info).timestamp = timestamp;
     (*info).wait_ns = t_start.elapsed().as_nanos() as u64;
+    (*info).dmabuf_fd = frame.dmabuf_source().as_raw_fd();
+    (*info).buffer_token = frame.dmabuf_source().token();
+    (*info).bytesperline = frame.get_plane_pitch().first().copied().unwrap_or(0) as u32;
+    (*info).coded_height = frame.capture_height();
     STATUS_OK
 }
 
@@ -1541,6 +1658,7 @@ pub unsafe extern "C" fn rkvdec_flush(decoder: *mut RkvdecDecoder) -> i32 {
         return STATUS_TRY_AGAIN;
     }
     if decoder.decoder.flush().is_err() {
+        eprintln!("rkvdec: flush failed");
         return STATUS_ERROR;
     }
 

@@ -68,6 +68,8 @@ int main(int /* argc */, char** /* argv */) {
                     &::android::CreateRkvdecAvcDecoderFactory);
     builder.decoder("c2.rkvdec.hevc.decoder", ::android::VideoCodec::HEVC,
                     &::android::CreateRkvdecHevcDecoderFactory);
+    builder.decoder("c2.rkvdec.hevc.decoder.main10", ::android::VideoCodec::HEVC,
+                    &::android::CreateRkvdecHevcMain10DecoderFactory);
     std::shared_ptr<C2ComponentStore> c2Store = std::move(builder).build();
     if (c2Store == nullptr) {
         LOG(FATAL) << "Cannot create the v4l2 Codec2 component store.";
