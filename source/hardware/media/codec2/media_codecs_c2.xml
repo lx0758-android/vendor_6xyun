@@ -3,27 +3,41 @@
   OrangePi-3B (RK3566) 硬件 H.264 / HEVC 编码器。
 
   只声明内核 rkvenc 驱动实际具备的能力：
-    - 最大 1920x1080，帧率上限 60；
+    - 最大 4096x2304@24（4K 为实验性能力，见下方推导注释）；
     - 输入 NV12/NV12M/ABGR32，H.264 按 16x16 宏块、HEVC 按 64x64 CTU；
     - 码率上限 40 Mbps（与驱动 BITRATE 控件的上限一致）；
     - HEVC 的非 IDR 帧要求可见高度大于 64，因此下限声明为 64x96。
+
+  尺寸上限的来源：rkvenc 驱动在 probe 时读取 VERSION 寄存器，按 pic_size
+  推导 max_width/max_height（drivers/media/platform/rockchip/rkvenc/rkvenc.c）：
+    pic_size=0 -> 4096x2304；pic_size=1 -> 1920x1088。
+  驱动只在 pic_size!=0 时打印 "RKVENC VERSION"，本机无该行且 v4l2-ctl
+  设 4096x2304 未被 clamp，判定为 pic_size=0。
+
+  块率必须与尺寸同时放开，否则 MediaCodecList 仍会按 blocks-per-second
+  过滤掉 4K 请求。按声明的 4096x2304@24 计算：
+    H.264: (4096/16)*(2304/16)*24 = 256*144*24 = 884736
+    HEVC : (4096/64)*(2304/64)*24 =  64* 36*24 =  55296
+  4K 帧率实测：screenrecord 动态画面 18.4fps，硬件单帧耗时中位数 34.5ms、
+  均值 42.1ms（≈24fps），因此只声明到 24fps，不声明 4096x2304@30/60。
+  码率受驱动控件上限约束为 40 Mbps，不在本清单内放开。
 
   profile/level 与输入输出颜色格式由组件接口自行上报，不在此重复。
 -->
 <MediaCodecs>
     <Encoders>
         <MediaCodec name="c2.v4l2.avc.encoder" type="video/avc">
-            <Limit name="size" min="32x32" max="1920x1080" />
+            <Limit name="size" min="32x32" max="4096x2304" />
             <Limit name="alignment" value="2x2" />
             <Limit name="block-size" value="16x16" />
-            <Limit name="blocks-per-second" min="1" max="489600" />
+            <Limit name="blocks-per-second" min="1" max="884736" />
             <Limit name="bitrate" range="1-40000000" />
         </MediaCodec>
         <MediaCodec name="c2.v4l2.hevc.encoder" type="video/hevc">
-            <Limit name="size" min="64x96" max="1920x1080" />
+            <Limit name="size" min="64x96" max="4096x2304" />
             <Limit name="alignment" value="2x2" />
             <Limit name="block-size" value="64x64" />
-            <Limit name="blocks-per-second" min="1" max="30600" />
+            <Limit name="blocks-per-second" min="1" max="55296" />
             <Limit name="bitrate" range="1-40000000" />
         </MediaCodec>
     </Encoders>

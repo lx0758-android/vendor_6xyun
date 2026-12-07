@@ -1,0 +1,49 @@
+From: 6xyun <6xyun@localhost>
+Subject: [PATCH] v4l2-encoder: expose AVC Level 5.2 for 4K H.264
+
+EncodeInterface 的 H.264 profile/level oneOf 列表只到 LEVEL_AVC_5_1，
+而 4K@60 + 40Mbps 需要 Level 5.2（5.1 的 maxMBPS 983040 不够，
+5.2 为 2073600）。4K H.264 configure 因此报：
+
+  V4L2EncodeInterface: Unable to find proper level with current config
+  CCodecConfig: config failed => BAD_VALUE
+  MediaCodec: configure failed with err 0xffffffea
+
+驱动本身支持到 H.264 Level 5.2（V4L2_CID_MPEG_VIDEO_H264_LEVEL 菜单
+0..5.2），只是组件没有暴露。本补丁：
+
+- `EncodeInterface` 的 H.264 level 列表增加 `LEVEL_AVC_5_2`；
+- `c2LevelToV4L2Level()` 增加 5.2 → `V4L2_MPEG_VIDEO_H264_LEVEL_5_2`
+  的映射。
+
+验证方式：4K H.264 screenrecord 应能 configure 成功并输出完整
+3840x2160；1080p H.264 回归保持正常。
+
+---
+diff --git a/components/EncodeInterface.cpp b/components/EncodeInterface.cpp
+--- a/components/EncodeInterface.cpp
++++ b/components/EncodeInterface.cpp
+@@ -343,7 +343,8 @@
+                                                  C2Config::LEVEL_AVC_3, C2Config::LEVEL_AVC_3_1,
+                                                  C2Config::LEVEL_AVC_3_2, C2Config::LEVEL_AVC_4,
+                                                  C2Config::LEVEL_AVC_4_1, C2Config::LEVEL_AVC_4_2,
+-                                                 C2Config::LEVEL_AVC_5, C2Config::LEVEL_AVC_5_1})})
++                                                 C2Config::LEVEL_AVC_5, C2Config::LEVEL_AVC_5_1,
++                                                 C2Config::LEVEL_AVC_5_2})})
+                         .withSetter(H264ProfileLevelSetter, mInputVisibleSize, mFrameRate, mBitrate)
+                         .build());
+     } else if (caps.codec == VideoCodec::VP8) {
+diff --git a/common/EncodeHelpers.cpp b/common/EncodeHelpers.cpp
+--- a/common/EncodeHelpers.cpp
++++ b/common/EncodeHelpers.cpp
+@@ -80,6 +80,10 @@
+         return V4L2_MPEG_VIDEO_H264_LEVEL_5_0;
+     case C2Config::LEVEL_AVC_5_1:
+         return V4L2_MPEG_VIDEO_H264_LEVEL_5_1;
++#ifdef V4L2_MPEG_VIDEO_H264_LEVEL_5_2
++    case C2Config::LEVEL_AVC_5_2:
++        return V4L2_MPEG_VIDEO_H264_LEVEL_5_2;
++#endif
+     default:
+         ALOGE("Unrecognizable C2 level (value = 0x%x)...", level);
+         return 0;

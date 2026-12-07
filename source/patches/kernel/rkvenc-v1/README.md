@@ -55,6 +55,7 @@ fe2612f678e2751aed0badcd1014e16d6904910f2391752f875ea2d1dbc5d5d4  183-06
 | `0005-rkvenc-crop-selection.patch` | 有状态 V4L2 编码客户端在 `S_FMT` 之后会用 `VIDIOC_S_SELECTION` 声明可见矩形，失败再退到 `VIDIOC_S_CROP`；驱动两者都没有时，编码器创建直接失败（`Failed to crop to specified visible rectangle`）。该补丁补上 `g_selection`/`s_selection`，只接受与协商编码尺寸一致的矩形 |
 | `0006-rkvenc-slice-cross-lines.patch` | 驱动漏写 `reg023`（`0x05c`）的 `sli_crs_en`（bit31），MPP 在公共初始化里无条件置 1。该位为 0 时，H.264 色度 DC 预测在宏块行边界不按左/上邻居规则连续，色度逐行累积漂移并饱和到 255，表现为画面偏品红加乱码。补上后与 MPP 一致 |
 | `0007-rkvenc-rgba-input.patch` | 声明 `V4L2_PIX_FMT_ABGR32` 并配置硬件 CSC，让 VEPU541 直接接受 RGBA_8888 输入。此前 Codec2 用 libyuv 在 CPU 上转 NV12，1024x768 下 HAL 线程占满一个核；改为零拷贝后 CPU 降到接近 0 |
+| `0008-rkvenc-vepu540-me-ram.patch` | RK3566/RK3568 是 VEPU540：按图片宽度计算 CIME line-buffer 宽度、在 ME RAM 容量内推导 `rama_h`/`rama_max`，并在宽度 > 1920 时按 CTU 行强制切 slice。驱动此前只实现 VEPU541 公式且未写 `cme_linebuf_w`，4K HEVC 只编码顶部若干 CTU 行 |
 
 `JOINED_WITH_1ST_FRAME` 下「参数集放到硬件完成之后拼接」的修复已合入板级内核的适配提交，不再作为独立补丁；它解决的是编码会话被拆的问题，与颜色无关。
 
