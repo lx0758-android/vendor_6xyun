@@ -1137,7 +1137,9 @@ void RkvdecC2Decoder::process(const std::unique_ptr<C2Work>& work,
     if (mProfileEnabled && mPending.find(timestamp) != mPending.end()) {
         ALOGW("duplicate pending timestamp %" PRIu64, timestamp);
     }
-    mPending[timestamp] = PendingWork{frameIndex, eos, nowNs()};
+    // 不覆盖：重复 timestamp 的 work 也要保留，否则先登记的 work 永远
+    // 等不到输出，CCodec 输出队列会停住。
+    mPending.emplace(timestamp, PendingWork{frameIndex, eos, nowNs()});
 
     pumpOutput(pool);
 
@@ -1154,7 +1156,11 @@ void RkvdecC2Decoder::process(const std::unique_ptr<C2Work>& work,
         // 流结束：等拷贝线程把前面所有帧都交付，再交 EOS worklet，
         // 保证 EOS 一定排在最后一帧之后。
         waitCopyIdle();
-        mPending.erase(timestamp);
+        // multimap::erase(key) 会删掉所有同 timestamp 的 work，这里只删
+        // EOS work 自己那一个。
+        auto eos_it = mPending.find(timestamp);
+        if (eos_it != mPending.end())
+            mPending.erase(eos_it);
         work->worklets.front()->output.flags = C2FrameData::FLAG_END_OF_STREAM;
         work->worklets.front()->output.buffers.clear();
         work->worklets.front()->output.ordinal = work->input.ordinal;

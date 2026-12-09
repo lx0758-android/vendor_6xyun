@@ -106,7 +106,11 @@ private:
     bool mSignalledEos;
 
     std::shared_ptr<C2BlockPool> mPool;
-    std::map<uint64_t, PendingWork> mPending;  // timestamp -> work
+    // timestamp -> work。必须允许重复 timestamp：播放器/容器时间戳可能
+    // 重复，用 map 会让后一个 work 覆盖前一个，被覆盖的 work 永不完成，
+    // CCodec 输出队列停住（表现为画面卡死、音频继续）。multimap 对等价
+    // key 保持插入顺序，输出时 find() 取最早登记的那个。
+    std::multimap<uint64_t, PendingWork> mPending;
 
     uint64_t mCurrentIndex;
     bool mCurrentEos;

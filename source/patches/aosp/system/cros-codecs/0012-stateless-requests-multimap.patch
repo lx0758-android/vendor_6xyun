@@ -1,0 +1,79 @@
+From: 6xyun <6xyun@localhost>
+Subject: [PATCH] cros-codecs: stateless requests 支持重复 PTS
+
+v4l2 stateless 解码器用 `HashMap<u64, Weak<Request>>` 按 timestamp（PTS）
+记录在途 request。容器出现重复 PTS 时，后一个 request 覆盖前一个，被覆盖
+的 frame 永远 dequeue 不到；`DecodedHandle::sync()` 等 120ms 后触发
+`panic!("there should not be a scenario where a queued frame is not
+returned.")`，Rust panic 转成 abort，整个 Codec2 服务被 SIGABRT 杀掉，
+播放器报“无法播放此视频”。
+
+本补丁把 requests 的值改成 `Vec<Weak<Request>>`：
+- 同一 PTS 的多个 request 依次追加，不再覆盖；
+- 出队/回收时从 Vec 弹出一个（`take_request_by_timestamp`），空则删除 key；
+- 与 C2 层 `RkvdecC2Decoder::mPending` 的 multimap 修复对应，覆盖两层。
+
+验证：重复 PTS 的素材连续播放/拖动不再出现 `Abort message: there should
+not be a scenario where a queued frame is not returned.`。
+
+---
+diff --git a/src/device/v4l2/stateless/device.rs b/src/device/v4l2/stateless/device.rs
+--- a/src/device/v4l2/stateless/device.rs
++++ b/src/device/v4l2/stateless/device.rs
+@@ -45,7 +45,7 @@
+     media_device: RawFd,
+     output_queue: V4l2OutputQueue,
+     capture_queue: V4l2CaptureQueue<V>,
+-    requests: HashMap<u64, Weak<RefCell<V4l2Request<V>>>>,
++    requests: HashMap<u64, Vec<Weak<RefCell<V4l2Request<V>>>>>,
+ }
+ 
+ impl<V: VideoFrame> DeviceHandle<V> {
+@@ -72,7 +72,7 @@
+             media_device,
+             output_queue,
+             capture_queue,
+-            requests: HashMap::<u64, Weak<RefCell<V4l2Request<V>>>>::new(),
++            requests: HashMap::<u64, Vec<Weak<RefCell<V4l2Request<V>>>>>::new(),
+         })
+     }
+ 
+@@ -110,7 +110,19 @@
+     }
+     fn insert_request_into_hash(&mut self, request: Weak<RefCell<V4l2Request<V>>>) {
+         let timestamp = request.upgrade().unwrap().as_ref().borrow().timestamp();
+-        self.requests.insert(timestamp, request);
++        // 同一 PTS 可能对应多个 request（容器重复时间戳）。用 Vec 保存，
++        // 避免后一个覆盖前一个，导致被覆盖的 frame 永远 dequeue 不到。
++        self.requests.entry(timestamp).or_default().push(request);
++    }
++
++    fn take_request_by_timestamp(&mut self, timestamp: u64)
++        -> Option<Weak<RefCell<V4l2Request<V>>>> {
++        let list = self.requests.get_mut(&timestamp)?;
++        let request = list.pop();
++        if list.is_empty() {
++            self.requests.remove(&timestamp);
++        }
++        request
+     }
+     fn try_dequeue_capture_buffers(&mut self) {
+         loop {
+@@ -122,7 +134,7 @@
+                     // unwrap() 会在长时间播放时 panic：
+                     //   called `Option::unwrap()` on a `None` value
+                     // 找不到就丢弃（buffer 已 dequeue，会被回收）。
+-                    match self.requests.remove(&timestamp) {
++                    match self.take_request_by_timestamp(timestamp) {
+                         Some(request) => {
+                             if let Some(request) = request.upgrade() {
+                                 if let Ok(mut request) = request.as_ref().try_borrow_mut() {
+@@ -153,7 +165,7 @@
+             match self.capture_queue.dequeue_buffer() {
+                 Ok(Some(buffer)) => {
+                     let dequeued_timestamp = buffer.timestamp();
+-                    let request = self.requests.remove(&dequeued_timestamp);
++                    let request = self.take_request_by_timestamp(dequeued_timestamp);
+                     if dequeued_timestamp == timestamp {
+                         return buffer;
+                     }
