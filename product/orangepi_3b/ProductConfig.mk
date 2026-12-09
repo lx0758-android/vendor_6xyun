@@ -22,6 +22,30 @@ PRODUCT_VENDOR_PROPERTIES += \
     dalvik.vm.heapmaxfree?=32m
 
 # ---------------------------------------------------------------------------
+# 持久化日志（logcatd）
+#
+# 默认打开 logd 的存档日志：logcatd 以 logd 用户运行，把 all 缓冲区持续写入
+# /data/misc/logd/logcat 并按大小轮转，重启后仍可回溯。用于偶发问题（卡死、
+# 服务被杀）事后分析，不再依赖复现时抓 logcat。
+#
+#   persist.logd.logpersistd            logcatd 表示启用存档
+#   persist.logd.logpersistd.buffer     要归档的缓冲区，all = main/system/crash 等
+#   persist.logd.logpersistd.size       保留的轮转文件数
+#   persist.logd.logpersistd.rotate_kbytes 单个文件大小（KB）
+#
+# 当前保留 8 x 4 MiB ≈ 32 MiB。日志量大的调试阶段可运行
+#   setprop persist.logd.logpersistd.size 32
+# 临时关闭：setprop persist.logd.logpersistd ""（关闭后 logcatd 停止）
+# 查看存档：adb shell su 0 logpersist.cat
+# 或直接读文件：adb shell su 0 cat /data/misc/logd/logcat
+# ---------------------------------------------------------------------------
+PRODUCT_VENDOR_PROPERTIES += \
+    persist.logd.logpersistd=logcatd \
+    persist.logd.logpersistd.buffer=all \
+    persist.logd.logpersistd.size=8 \
+    persist.logd.logpersistd.rotate_kbytes=4096
+
+# ---------------------------------------------------------------------------
 # 产品标识
 # ---------------------------------------------------------------------------
 PRODUCT_NAME := orangepi_3b
