@@ -33,6 +33,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <utility>
 #include <vector>
@@ -50,6 +51,9 @@ constexpr uint32_t kMinInputBytes = 4;
 constexpr uint32_t kDefaultOutputDelay = 8;
 // 与 minigbm 补丁 0003 的 HAL_PIXEL_FORMAT_YUV420_10BIT_NV15 保持一致。
 constexpr uint32_t kHalPixelFormatNv15 = 0x15F;
+// 与 minigbm 补丁 0006 的 AFBC 解码输出格式保持一致（vendor 范围）。
+constexpr uint32_t kHalPixelFormatAfbc8 = 0x160;   // DRM_FORMAT_YUV420_8BIT
+constexpr uint32_t kHalPixelFormatAfbc10 = 0x161;  // DRM_FORMAT_YUV420_10BIT
 
 // /dev/dma_heap/system 的 ioctl。直接本地定义，避免依赖内核 uapi 头版本。
 struct DmaHeapAllocationData {
@@ -258,8 +262,11 @@ RkvdecC2Decoder::RkvdecC2Decoder(const char* name, c2_node_id_t id,
       mDecoder(nullptr),
       mIsHevc(intfImpl->isHevc()),
       mMain10(intfImpl->isMain10()),
-      mDirectHalFormat(intfImpl->isMain10() ? kHalPixelFormatNv15
-                                           : HAL_PIXEL_FORMAT_YCbCr_420_888),
+      mAfbc(property_get_bool("debug.rkvdec.c2.afbc", true)),
+      mDirectHalFormat(mAfbc ? (intfImpl->isMain10() ? kHalPixelFormatAfbc10
+                                                    : kHalPixelFormatAfbc8)
+                             : (intfImpl->isMain10() ? kHalPixelFormatNv15
+                                                     : HAL_PIXEL_FORMAT_YCbCr_420_888)),
       mSignalledError(false),
       mSignalledEos(false),
       mCurrentIndex(0),
@@ -319,10 +326,20 @@ int RkvdecC2Decoder::allocExternal(uint32_t width, uint32_t height, uint32_t siz
     if (!mPool) {
         return -1;
     }
-    C2MemoryUsage usage = {C2MemoryUsage::CPU_READ, C2MemoryUsage::CPU_WRITE};
+    // AFBC 缓冲不能被 CPU 映射，不能申请 CPU 读写用途；线性路径保持原样。
+    C2MemoryUsage usage = mAfbc ? C2MemoryUsage(0)
+                                : C2MemoryUsage(C2MemoryUsage::CPU_READ,
+                                                C2MemoryUsage::CPU_WRITE);
     std::shared_ptr<C2GraphicBlock> block;
+    if (mProfileEnabled) {
+        ALOGI("allocExternal enter %ux%u size=%u fmt=0x%x", width, height, size,
+              mDirectHalFormat);
+    }
     c2_status_t err =
             mPool->fetchGraphicBlock(width, height, mDirectHalFormat, usage, &block);
+    if (mProfileEnabled) {
+        ALOGI("allocExternal fetch rc=%d block=%d", err, block != nullptr);
+    }
     if (err != C2_OK || !block) {
         ALOGW("direct fetchGraphicBlock(%ux%u fmt=0x%x) failed: %d", width, height,
               mDirectHalFormat, err);
@@ -355,11 +372,13 @@ int RkvdecC2Decoder::allocExternal(uint32_t width, uint32_t height, uint32_t siz
 
     // 注意：allocator 的 size 参数带 256KB 余量，minigbm 按 CTB/colmv 精确
     // 分配后可能比它小；vb2 校验用的是 dma-buf 真实大小，shim 会自行 lseek。
-    // 这里只做日志，不按提示值拒绝。
+    // 这里只做日志，不按提示值拒绝。actual < hint 是常态，只在首帧打一次，
+    // 否则每帧 ALOGI 会刷屏并掩盖真实错误。
     const off_t actual = lseek(dmabufFd, 0, SEEK_END);
-    if (actual > 0 && ((uint64_t)actual < size || !mDirectSizeLogged)) {
+    if (!mDirectSizeLogged && actual > 0) {
         mDirectSizeLogged = true;
-        ALOGI("direct NV15 block size: actual=%lld hint=%u", (long long)actual, size);
+        ALOGI("direct block size: actual=%lld hint=%u fmt=0x%x", (long long)actual, size,
+              mDirectHalFormat);
     }
 
     const uint64_t id = mNextExternalToken++;
@@ -384,9 +403,9 @@ std::shared_ptr<C2GraphicBlock> RkvdecC2Decoder::takeExternalBlock(uint64_t toke
 
 void RkvdecC2Decoder::finishDirectFrame(uint64_t frameIndex, uint64_t timestamp,
                                         const std::shared_ptr<C2GraphicBlock>& block,
-                                        uint32_t width, uint32_t height) {
+                                        uint32_t width, uint32_t height, uint32_t cropTop) {
     mDirectFrames++;
-    finishPendingWork(frameIndex, timestamp, block, width, height);
+    finishPendingWork(frameIndex, timestamp, block, width, height, cropTop);
 }
 
 int RkvdecC2Decoder::allocDmabuf(uint32_t width, uint32_t height, uint32_t size) {
@@ -411,6 +430,19 @@ int RkvdecC2Decoder::allocDmabuf(uint32_t width, uint32_t height, uint32_t size)
 
 c2_status_t RkvdecC2Decoder::createDecoder() {
     destroyDecoder();
+    // AFBC 必须走外部 CAPTURE（Surface GraphicBlock）零拷贝；否则退回 NV15/NV12。
+    if (mAfbc && !mDirect) {
+        ALOGW("AFBC requires debug.rkvdec.c2.direct=1; disabling AFBC");
+        mAfbc = false;
+        mDirectHalFormat = mMain10 ? kHalPixelFormatNv15 : HAL_PIXEL_FORMAT_YCbCr_420_888;
+    }
+    // cros-codecs 在创建解码器时读取该变量决定 CAPTURE 覆盖格式（必须在
+    // STREAMON 之前）；AFBC 关闭时必须清掉，避免影响其它实例。
+    if (mAfbc) {
+        setenv("CROS_CODECS_CAPTURE_FOURCC", mMain10 ? "YU10" : "YU08", 1);
+    } else {
+        unsetenv("CROS_CODECS_CAPTURE_FOURCC");
+    }
     mDecoder = rkvdec_create(mIsHevc ? RKVDEC_CODEC_HEVC : RKVDEC_CODEC_H264);
     if (!mDecoder) {
         ALOGE("rkvdec_create failed");
@@ -422,8 +454,8 @@ c2_status_t RkvdecC2Decoder::createDecoder() {
     if (mDirect) {
         rkvdec_set_external_allocator(mDecoder, &RkvdecC2Decoder::AllocExternalThunk,
                                       &RkvdecC2Decoder::FreeExternalThunk, this);
-        ALOGI("zero-copy direct scanout enabled (external C2 blocks, fmt=0x%x)",
-              mDirectHalFormat);
+        ALOGI("zero-copy direct scanout enabled (external C2 blocks, fmt=0x%x, afbc=%d)",
+              mDirectHalFormat, mAfbc);
     }
     const int skipVerify = property_get_bool("debug.rkvdec.c2.skip_verify", 0);
     rkvdec_set_skip_verify(mDecoder, skipVerify);
@@ -505,19 +537,21 @@ c2_status_t RkvdecC2Decoder::onFlush_sm() {
 
 void RkvdecC2Decoder::finishPendingWork(uint64_t frameIndex, uint64_t timestamp,
                                         const std::shared_ptr<C2GraphicBlock>& block,
-                                        uint32_t width, uint32_t height) {
+                                        uint32_t width, uint32_t height, uint32_t cropTop) {
     mFinishCount++;
     if (mProfileEnabled && mFinishCount <= 5) {
         ALOGI("finish idx=%" PRIu64 " ts=%" PRIu64, frameIndex, timestamp);
     }
     (void)width;
     (void)height;
-    finish(frameIndex, [this, block, timestamp, width, height](const std::unique_ptr<C2Work>& work) {
+    finish(frameIndex, [this, block, timestamp, width, height, cropTop](const std::unique_ptr<C2Work>& work) {
         mFinishApplied++;
         work->worklets.front()->output.flags = (C2FrameData::flags_t)0;
         work->worklets.front()->output.buffers.clear();
         if (block) {
-            C2Rect crop(width, height);
+            // AFBC 帧的 coded 高度比显示高度多出的行在顶部/底部各一半，
+            // cropTop 由调用方按 (coded_h - display_h)/2 计算；线性路径为 0。
+            C2Rect crop = C2Rect(width, height).at(0, cropTop);
             work->worklets.front()->output.buffers.push_back(
                     C2Buffer::CreateGraphicBuffer(block->share(crop, C2Fence())));
         }
@@ -852,7 +886,7 @@ void RkvdecC2Decoder::copyWorkerLoop() {
             });
             continue;
         }
-        finishPendingWork(job.frameIndex, job.timestamp, job.block, job.width, job.height);
+        finishPendingWork(job.frameIndex, job.timestamp, job.block, job.width, job.height, 0);
     }
 }
 
@@ -879,16 +913,30 @@ void RkvdecC2Decoder::pumpOutput(const std::shared_ptr<C2BlockPool>& pool) {
         // 两者都由 shim 落到 YV12 输出；NV15 只取高 8 位，不走 RGA。
         const uint32_t fourccNv12 = (uint32_t)('N' | ('V' << 8) | ('1' << 16) | ('2' << 24));
         const uint32_t fourccNv15 = (uint32_t)('N' | ('V' << 8) | ('1' << 16) | ('5' << 24));
-        if (info.fourcc != fourccNv12 && info.fourcc != fourccNv15) {
+        const uint32_t fourccYu08 = (uint32_t)('Y' | ('U' << 8) | ('0' << 16) | ('8' << 24));
+        const uint32_t fourccYu10 = (uint32_t)('Y' | ('U' << 8) | ('1' << 16) | ('0' << 24));
+        const bool afbcFrame = info.fourcc == fourccYu08 || info.fourcc == fourccYu10;
+        if (afbcFrame != mAfbc) {
+            ALOGE("output fourcc 0x%x unexpected (afbc=%d)", info.fourcc, mAfbc);
+            rkvdec_drop_frame(mDecoder);
+            mSignalledError = true;
+            break;
+        }
+        if (!afbcFrame && info.fourcc != fourccNv12 && info.fourcc != fourccNv15) {
             ALOGE("unsupported output fourcc 0x%x", info.fourcc);
             rkvdec_drop_frame(mDecoder);
             mSignalledError = true;
             break;
         }
 
+        // AFBC 的 coded 高度比显示高度多出的行上下各一半（1088/1080 → 4）。
+        const uint32_t cropTop =
+                afbcFrame && info.coded_height > info.height
+                        ? (info.coded_height - info.height) / 2
+                        : 0;
+
         // Phase 2 零拷贝：CAPTURE 块就是 Surface 的 GraphicBlock，直接交付。
-        if (mDirect && (info.fourcc == fourccNv15 || info.fourcc == fourccNv12) &&
-            info.buffer_token != 0) {
+        if (mDirect && info.buffer_token != 0) {
             auto it = mPending.find(info.timestamp);
             if (it == mPending.end()) {
                 ALOGW("no pending work for direct timestamp %" PRIu64, info.timestamp);
@@ -910,9 +958,15 @@ void RkvdecC2Decoder::pumpOutput(const std::shared_ptr<C2BlockPool>& pool) {
                       info.bytesperline, info.coded_height, (uint32_t)block->width(),
                       (uint32_t)block->height());
             }
+            if (afbcFrame && mDirectFrames == 0) {
+                ALOGI("afbc direct frame: %ux%u cropTop=%u block=%ux%u fourcc=0x%x",
+                      info.width, info.height, cropTop, (uint32_t)block->width(),
+                      (uint32_t)block->height(), info.fourcc);
+            }
             // 释放解码器的显示引用；DPB 若仍引用同一缓冲，free 回调不会触发。
             rkvdec_drop_frame(mDecoder);
-            finishDirectFrame(pending.frameIndex, info.timestamp, block, info.width, info.height);
+            finishDirectFrame(pending.frameIndex, info.timestamp, block, info.width, info.height,
+                              cropTop);
             if (mProfileEnabled) {
                 mProfileFrames++;
                 mOutCount++;
@@ -1088,6 +1142,10 @@ void RkvdecC2Decoder::process(const std::unique_ptr<C2Work>& work,
     const bool codecConfig = (work->input.flags & C2FrameData::FLAG_CODEC_CONFIG) != 0;
     mCurrentIndex = frameIndex;
     mCurrentEos = eos;
+    if (mProfileEnabled) {
+        ALOGI("process enter idx=%" PRIu64 " ts=%" PRIu64 " eos=%d cc=%d bufs=%zu",
+              frameIndex, timestamp, eos, codecConfig, work->input.buffers.size());
+    }
 
     size_t inSize = 0;
     const uint8_t* inData = nullptr;
@@ -1104,12 +1162,16 @@ void RkvdecC2Decoder::process(const std::unique_ptr<C2Work>& work,
         inSize = rView->capacity();
         inData = rView->data();
     }
+    if (mProfileEnabled) {
+        ALOGI("process input size=%zu mapped=%d", inSize, inData != nullptr);
+    }
 
     if (inSize >= kMinInputBytes && inData) {
         const uint64_t tSubmit0 = mProfileEnabled ? nowNs() : 0;
         int rc = rkvdec_queue(mDecoder, inData, inSize, timestamp);
         if (mProfileEnabled) {
             mProfileSubmitNs += nowNs() - tSubmit0;
+            ALOGI("process queue rc=%d size=%zu", rc, inSize);
         }
         if (rc != RKVDEC_OK) {
             ALOGE("rkvdec_queue failed: %d", rc);

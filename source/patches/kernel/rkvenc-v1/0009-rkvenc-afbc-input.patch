@@ -1,0 +1,265 @@
+From: 6xyun <6xyun@localhost>
+Subject: [PATCH] rkvenc: accept AFBC V1/V2 YUV420 8bit input
+
+VEPU540 的 fbc_cap 支持 AFBC 视频源（RK3568 TRM 1.1 §10.5）；
+MPP 的 vepu540 能力表声明 AFBC_V1 | AFBC_V2 输入。本补丁把两种版本
+都补到主线 rkvenc：
+
+- OUTPUT 新增两种 fourcc（都是单平面 8bit YUV420）：
+  - `YU08`（'Y','U','0','8'）= 解码器输出的 AFBC_V2；
+  - `YV08`（'Y','V','0','8'）= ISP/相机输出的 AFBC_V1；
+- `try_fmt` 的 bytesperline 使用 header stride：
+  - V2：ALIGN(width,64)；
+  - V1：ALIGN(width,16)（MPP 对 AFBC_V1 的定义）。
+- sizeimage 按对应布局计算：
+  - V2：payload + body + colmv（与 minigbm/解码器一致）；
+  - V1：payload + body（ISP 没有 colmv），
+    payload = ALIGN(hdr_stride * ALIGN(height,16) / 16, 4K)。
+- `ADR_SRC0` = header 基址；`ADR_SRC1`：
+  - V2：也用 header 基址（V2 header 内含 body 偏移，实测叠加偏移
+    会得到整屏 16x16 块状噪声）；
+  - V1：header + payload_offset（V1 header 不带 body 偏移）。
+- `SRC_PROC` 置 `AFBCD_EN`（TRM bit30 / MPP afbcd_en），
+  `DTRNS_MAP` 置 `afbc_bsize=1`（64B burst，与 MPP 一致）。
+- 其余路径（NV12/NV12M/RGBA）保持原逻辑。
+- 4:2:2 暂不开放：HEVC/H.264 的 SPS 仍固定 4:2:0，需要单独补
+  chroma_format_idc 后再评估。
+
+验证：
+- V2：解码 1080p HEVC 8bit 到 YU08，同一 dma-buf 作为编码器 INPUT
+  （V4L2_MEMORY_DMABUF），输出 HEVC 可正常解码，画面与源一致；
+- V1：驱动/寄存器路径已实现，等待 ISP/相机或合成 V1 缓冲上机验证。
+
+---
+diff --git a/drivers/media/platform/rockchip/rkvenc/rkvenc-v4l2.c b/drivers/media/platform/rockchip/rkvenc/rkvenc-v4l2.c
+index c5040a23e7a4..e27957931d98 100644
+--- a/drivers/media/platform/rockchip/rkvenc/rkvenc-v4l2.c
++++ b/drivers/media/platform/rockchip/rkvenc/rkvenc-v4l2.c
+@@ -38,16 +38,28 @@ static inline struct rkvenc_ctx *fh_to_rkvenc_ctx(void *priv)
+ /* Format tables                                                            */
+ /* ----------------------------------------------------------------------- */
+ 
++/*
++ * AFBC 输入 fourcc：
++ *   YU08 = 解码器输出的 AFBC_V2 YUV420 8bit（header 内含 body 偏移）；
++ *   YV08 = ISP/相机输出的 AFBC_V1 YUV420 8bit。
++ * V1 的 header 不带 body 偏移，必须显式给 ADR_SRC1。
++ * 4:2:2 输入暂不开放：HEVC/H.264 的 SPS 仍固定 4:2:0，需要单独补。
++ */
++#define V4L2_PIX_FMT_YUV420_8BIT_AFBC		v4l2_fourcc('Y', 'U', '0', '8')
++#define V4L2_PIX_FMT_YUV420_8BIT_AFBC_V1	v4l2_fourcc('Y', 'V', '0', '8')
++
+ struct rkvenc_fmt {
+ 	u32 fourcc;
+ 	u8 num_planes;
+ };
+ 
+-/* OUTPUT (raw) formats: NV12/NV12M，或交给硬件 CSC 的 RGBA。 */
++/* OUTPUT (raw) formats: NV12/NV12M、AFBC（V1/V2）、RGBA。 */
+ static const struct rkvenc_fmt rkvenc_output_fmts[] = {
+ 	{ V4L2_PIX_FMT_ABGR32, 1 },
+ 	{ V4L2_PIX_FMT_NV12, 1 },
+ 	{ V4L2_PIX_FMT_NV12M, 2 },
++	{ V4L2_PIX_FMT_YUV420_8BIT_AFBC, 1 },
++	{ V4L2_PIX_FMT_YUV420_8BIT_AFBC_V1, 1 },
+ };
+ 
+ /* CAPTURE (coded) formats. */
+@@ -72,6 +84,51 @@ static bool rkvenc_is_h264(u32 fourcc)
+ 	return fourcc == V4L2_PIX_FMT_H264;
+ }
+ 
++static bool rkvenc_is_afbc(u32 fourcc)
++{
++	return fourcc == V4L2_PIX_FMT_YUV420_8BIT_AFBC ||
++	       fourcc == V4L2_PIX_FMT_YUV420_8BIT_AFBC_V1;
++}
++
++static bool rkvenc_afbc_is_v1(u32 fourcc)
++{
++	return fourcc == V4L2_PIX_FMT_YUV420_8BIT_AFBC_V1;
++}
++
++/* V1（ISP）用 16B 对齐的 header stride；V2（解码器）用 64B。 */
++static u32 rkvenc_afbc_hdr_stride(u32 width, u32 fourcc)
++{
++	return ALIGN(width, rkvenc_afbc_is_v1(fourcc) ? 16 : 64);
++}
++
++/*
++ * AFBC body 偏移：
++ *   V1：ALIGN(hdr_stride * ALIGN(height,16) / 16, 4K)，无额外行；
++ *   V2：ALIGN(hdr_stride * (ALIGN(height,16) + 64) / 16, 4K)（解码器 extra）。
++ */
++static u32 rkvenc_afbc_payload_offset(u32 width, u32 height, u32 fourcc)
++{
++	u32 hdr_stride = rkvenc_afbc_hdr_stride(width, fourcc);
++	u32 aligned_h = ALIGN(height, 16);
++
++	if (rkvenc_afbc_is_v1(fourcc))
++		return ALIGN((u64)hdr_stride * aligned_h / 16, 4096);
++	return ALIGN((u64)hdr_stride * (aligned_h + 64) / 16, 4096);
++}
++
++static u32 rkvenc_afbc_plane_size(u32 width, u32 height, u32 fourcc)
++{
++	u32 aligned_h = ALIGN(height, 16);
++	u32 n_blocks = ALIGN(width, 16) * aligned_h / 256;
++	u32 body = n_blocks * ALIGN(12 * 256 / 8, 128);
++	u32 size = rkvenc_afbc_payload_offset(width, height, fourcc) + body;
++
++	/* V2 解码器缓冲尾部还有 colmv；V1/ISP 没有。 */
++	if (!rkvenc_afbc_is_v1(fourcc))
++		size += 128 * DIV_ROUND_UP(width, 16) * DIV_ROUND_UP(height, 16);
++	return size;
++}
++
+ /* ----------------------------------------------------------------------- */
+ /* Control snapshot helpers                                                 */
+ /* ----------------------------------------------------------------------- */
+@@ -226,6 +283,10 @@ static u32 rkvenc_output_plane_size(struct rkvenc_ctx *ctx, unsigned int plane)
+ 	u32 bpl = ctx->bytesperline;
+ 	u32 h = ctx->height;
+ 
++	/* AFBC 是单块压缩缓冲：header/payload/colmv 都在 plane 0。 */
++	if (rkvenc_is_afbc(ctx->src_fourcc))
++		return rkvenc_afbc_plane_size(ctx->width, ctx->height, ctx->src_fourcc);
++
+ 	/* RGBA_8888 是单平面 4 字节/像素，色度由硬件 CSC 生成。 */
+ 	if (ctx->src_fourcc == V4L2_PIX_FMT_ABGR32)
+ 		return bpl * h;
+@@ -505,12 +566,28 @@ static void rkvenc_device_run(void *priv)
+ 	f.src.stride[1] = ctx->bytesperline;
+ 	f.src.rgb = ctx->src_fourcc == V4L2_PIX_FMT_ABGR32;
+ 	f.src.rbuv_swap = f.src.rgb;
++	f.src.afbc = ctx->src_afbc;
++	f.src.afbc_v1 = ctx->src_afbc_v1;
+ 	f.src.plane[0] = lower_32_bits(
+ 		vb2_dma_contig_plane_dma_addr(&src->vb2_buf, 0));
+ 	if (f.src.rgb) {
+ 		/* RGB 单平面：色度由硬件 CSC 生成，不使用 ADR_SRC1/2。 */
+ 		f.src.plane[1] = 0;
+ 		f.src.plane[2] = 0;
++	} else if (f.src.afbc) {
++		/*
++		 * AFBC 输入：ADR_SRC0 是 header 基址。
++		 *   V2（解码器）：header 内含 body 偏移，ADR_SRC1 也用 header
++		 *     基址（叠加 payload_offset 会整屏块状噪声）；
++		 *   V1（ISP）：header 不含 body 偏移，ADR_SRC1 必须是
++		 *     header + payload_offset。
++		 * ADR_SRC2 对 AFBC 无意义。
++		 */
++		f.src.plane[1] = f.src.plane[0];
++		if (ctx->src_afbc_v1)
++			f.src.plane[1] += rkvenc_afbc_payload_offset(
++				ctx->width, ctx->height, ctx->src_fourcc);
++		f.src.plane[2] = f.src.plane[0];
+ 	} else if (ctx->src_num_planes == 1) {
+ 		f.src.plane[1] = f.src.plane[0] + ctx->bytesperline * ctx->height;
+ 	} else {
+@@ -834,6 +911,18 @@ static void rkvenc_try_fmt_vid_out(struct rkvenc_ctx *ctx, struct v4l2_format *f
+ 		return;
+ 	}
+ 
++	if (rkvenc_is_afbc(fmt->fourcc)) {
++		/*
++		 * AFBC 的 bytesperline 是 header stride（编码器 SRC_STRD0
++		 * 直接使用），不是线性等效 pitch；由驱动给定，忽略用户值。
++		 */
++		pix->plane_fmt[0].bytesperline =
++			rkvenc_afbc_hdr_stride(pix->width, fmt->fourcc);
++		pix->plane_fmt[0].sizeimage =
++			rkvenc_afbc_plane_size(pix->width, pix->height, fmt->fourcc);
++		return;
++	}
++
+ 	bpl = ALIGN(pix->width, 16);
+ 	pix->plane_fmt[0].bytesperline = bpl;
+ 	if (fmt->num_planes == 2) {
+@@ -907,6 +996,8 @@ static int rkvenc_s_fmt_vid_out(struct file *file, void *priv,
+ 	rkvenc_try_fmt_vid_out(ctx, f);
+ 	ctx->src_fourcc = f->fmt.pix_mp.pixelformat;
+ 	ctx->src_num_planes = f->fmt.pix_mp.num_planes;
++	ctx->src_afbc = rkvenc_is_afbc(ctx->src_fourcc);
++	ctx->src_afbc_v1 = rkvenc_afbc_is_v1(ctx->src_fourcc);
+ 	ctx->width = f->fmt.pix_mp.width;
+ 	ctx->height = f->fmt.pix_mp.height;
+ 	ctx->bytesperline = f->fmt.pix_mp.plane_fmt[0].bytesperline;
+diff --git a/drivers/media/platform/rockchip/rkvenc/rkvenc-vepu541-regs.h b/drivers/media/platform/rockchip/rkvenc/rkvenc-vepu541-regs.h
+index e9fd4c6abcd7..20156dbe6b23 100644
+--- a/drivers/media/platform/rockchip/rkvenc/rkvenc-vepu541-regs.h
++++ b/drivers/media/platform/rockchip/rkvenc/rkvenc-vepu541-regs.h
+@@ -55,6 +55,8 @@
+ 
+ #define RKVENC_DTRNS_MAP			0x03c
+ #define   RKVENC_DTRNS_MAP_BSW_BUS_EDIN		GENMASK(14, 12)
++/* AFBC 源加载 burst size：0 = 32B，1 = 64B（MPP 固定置 1）。 */
++#define   RKVENC_DTRNS_MAP_AFBC_BSIZE		BIT(27)
+ 
+ #define RKVENC_DTRNS_CFG			0x040
+ #define   RKVENC_DTRNS_CFG_DSPR_OTSD		BIT(7)
+@@ -85,6 +87,8 @@
+ #define   RKVENC_CSC_OFST_Y			GENMASK(20, 16)
+ 
+ #define RKVENC_SRC_PROC				0x058
++/* AFBC 输入使能（TRM：SRC_PROC bit30，与 MPP afbcd_en 一致）。 */
++#define   RKVENC_SRC_PROC_AFBCD_EN		BIT(30)
+ #define   RKVENC_SRC_PROC_TXA_EN		BIT(29)
+ 
+ /*
+diff --git a/drivers/media/platform/rockchip/rkvenc/rkvenc-vepu541.c b/drivers/media/platform/rockchip/rkvenc/rkvenc-vepu541.c
+index da057ddcfb8c..224763a0b20e 100644
+--- a/drivers/media/platform/rockchip/rkvenc/rkvenc-vepu541.c
++++ b/drivers/media/platform/rockchip/rkvenc/rkvenc-vepu541.c
+@@ -123,7 +123,9 @@ static void rkvenc_buffers_build(const struct rkvenc_frame *f,
+ 		src_fmt |= RKVENC_SRC_FMT_RBUV_SWAP;
+ 
+ 	rkvenc_img_l1(img, RKVENC_SRC_FMT, src_fmt);
+-	rkvenc_img_l1(img, RKVENC_SRC_PROC, RKVENC_SRC_PROC_TXA_EN);
++	rkvenc_img_l1(img, RKVENC_SRC_PROC,
++		      RKVENC_SRC_PROC_TXA_EN |
++		      (src->afbc ? RKVENC_SRC_PROC_AFBCD_EN : 0));
+ 	rkvenc_img_l1(img, RKVENC_SRC_STRID,
+ 		      FIELD_PREP(RKVENC_SRC_STRID_STRD0, src->stride[0]) |
+ 		      FIELD_PREP(RKVENC_SRC_STRID_STRD1, src->stride[1]));
+@@ -172,7 +174,8 @@ static void rkvenc_buffers_build(const struct rkvenc_frame *f,
+ 	rkvenc_img_l1(img, RKVENC_ADR_BSBT, bs->base + bs->size - 1);
+ 	rkvenc_img_l1(img, RKVENC_ADR_BSBS, bs->base + bs->offset);
+ 	rkvenc_img_l1(img, RKVENC_DTRNS_MAP,
+-		      FIELD_PREP(RKVENC_DTRNS_MAP_BSW_BUS_EDIN, 7));
++		      FIELD_PREP(RKVENC_DTRNS_MAP_BSW_BUS_EDIN, 7) |
++		      (src->afbc ? RKVENC_DTRNS_MAP_AFBC_BSIZE : 0));
+ }
+ 
+ static int rkvenc_frame_check(const struct rkvenc_frame *f)
+diff --git a/drivers/media/platform/rockchip/rkvenc/rkvenc-vepu541.h b/drivers/media/platform/rockchip/rkvenc/rkvenc-vepu541.h
+index 57622a96ab4d..806dff8ca19b 100644
+--- a/drivers/media/platform/rockchip/rkvenc/rkvenc-vepu541.h
++++ b/drivers/media/platform/rockchip/rkvenc/rkvenc-vepu541.h
+@@ -28,6 +28,11 @@ struct rkvenc_src {
+ 	bool rgb;
+ 	/* Android RGBA_8888 与 VEPU 的 BGRA8888 相差一次 R/B 交换。 */
+ 	bool rbuv_swap;
++	/* AFBC 输入：色度与亮度都在同一块压缩缓冲里，plane[1] 不再使用
++	 * 线性偏移；stride 为 AFBC header stride。 */
++	bool afbc;
++	/* AFBC_V1（ISP）：ADR_SRC1 由驱动显式指向 body 基址。 */
++	bool afbc_v1;
+ };
+ 
+ struct rkvenc_bs {
+diff --git a/drivers/media/platform/rockchip/rkvenc/rkvenc.h b/drivers/media/platform/rockchip/rkvenc/rkvenc.h
+index 5ccd6df72ba6..5a3a832ee6bf 100644
+--- a/drivers/media/platform/rockchip/rkvenc/rkvenc.h
++++ b/drivers/media/platform/rockchip/rkvenc/rkvenc.h
+@@ -208,6 +208,10 @@ struct rkvenc_ctx {
+ 
+ 	/* OUTPUT (raw) format details. */
+ 	u32 src_num_planes;
++	/* AFBC 输入：plane[0] 指向 AFBC header，bytesperline 为 header stride。 */
++	bool src_afbc;
++	/* AFBC_V1（ISP/相机）：ADR_SRC1 需要显式给 body 偏移。 */
++	bool src_afbc_v1;
+ 
+ 	/* JOINED_WITH_1ST_FRAME header bookkeeping: once the first IDR
+ 	 * has prepended its parameter sets, no later IDR in this stream

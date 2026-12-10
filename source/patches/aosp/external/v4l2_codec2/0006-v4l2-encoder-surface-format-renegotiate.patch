@@ -1,0 +1,115 @@
+From: 6xyun <6xyun@localhost>
+Subject: [PATCH] v4l2-encoder: surface 输入按实际格式重协商
+
+补丁 0001 把 kInputPixelFormat 改成 ARGB（让 CPU RGBA 输入走 VEPU541
+硬件 CSC）。解码器把结果直接渲染到编码器 input surface（零拷贝转码）
+时，输入 block 是线性 NV12，于是 `mEncoder->inputFormat()(ARGB) !=
+format(NV12)`，EncodeComponent 会去创建 FormatConverter（CPU 转换）。
+该平台转换器创建失败，组件随即 reportError(C2_CORRUPTED)，之后所有
+work 都报 “component is not running”，表现为 enc 恒为 0。
+
+本补丁让 surface（graphic block）输入不再走 CPU 转换：
+- EncodeComponent：graphic block 且格式不一致时不再创建 FormattConverter，
+  仅对 linear block 保留原有转换路径；
+- V4L2Encoder::encode()：首帧把 V4L2 输入格式重协商成实际输入格式
+  （线性 NV12 等），复用 0005 已有的 reconfigureInputFormat()。
+
+AFBC 输入仍走 0005 的 YU08/YV08 重协商；CPU RGBA 输入的 ARGB 默认不变。
+
+验证：解码 1080p HEVC → 编码器 input surface → v4l2 HEVC 编码，
+150 帧全部输出（enc=151），与 0006 一起修的 minigbm AFBC 编码器输入
+配合可跑通 AFBC 零拷贝转码。
+
+---
+diff --git a/components/EncodeComponent.cpp b/components/EncodeComponent.cpp
+--- a/components/EncodeComponent.cpp
++++ b/components/EncodeComponent.cpp
+@@ -525,16 +525,27 @@
+         // AFBC 输入不能走 FormatConverter（CPU 不能 map）；由 V4L2Encoder 在
+         // 首帧把输入格式重新协商成 YU08。
+         if (!afbc && mEncoder->inputFormat() != format) {
+-            ALOG_ASSERT(!mInputFormatConverter);
+-            ALOGV("Creating input format convertor (%s)",
+-                  videoPixelFormatToString(mEncoder->inputFormat()).c_str());
+-            mInputFormatConverter =
+-                    FormatConverter::create(mEncoder->inputFormat(), mEncoder->visibleSize(),
+-                                            VideoEncoder::kInputBufferCount, mEncoder->codedSize());
+-            if (!mInputFormatConverter) {
+-                ALOGE("Failed to created input format convertor");
+-                reportError(C2_CORRUPTED);
+-                return;
++            // Surface（graphic block）零拷贝输入：不能走 CPU FormatConverter，
++            // 由 V4L2Encoder 在 encode() 首帧把 V4L2 输入格式重协商成 |format|。
++            // 这样保留 kInputPixelFormat(ARGB) 的 CPU-RGBA 优化，同时让解码器
++            // 输出的线性 NV12 直接进编码器，避免转换器创建失败导致组件停摆。
++            if (!work->input.buffers.front()->data().graphicBlocks().empty()) {
++                ALOGV("Surface input format %s differs from encoder %s, renegotiating",
++                      videoPixelFormatToString(format).c_str(),
++                      videoPixelFormatToString(mEncoder->inputFormat()).c_str());
++            } else {
++                ALOG_ASSERT(!mInputFormatConverter);
++                ALOGV("Creating input format convertor (%s)",
++                      videoPixelFormatToString(mEncoder->inputFormat()).c_str());
++                mInputFormatConverter =
++                        FormatConverter::create(mEncoder->inputFormat(), mEncoder->visibleSize(),
++                                                VideoEncoder::kInputBufferCount,
++                                                mEncoder->codedSize());
++                if (!mInputFormatConverter) {
++                    ALOGE("Failed to created input format convertor");
++                    reportError(C2_CORRUPTED);
++                    return;
++                }
+             }
+         }
+     }
+diff --git a/v4l2/V4L2Encoder.cpp b/v4l2/V4L2Encoder.cpp
+--- a/v4l2/V4L2Encoder.cpp
++++ b/v4l2/V4L2Encoder.cpp
+@@ -129,22 +129,32 @@
+         return false;
+     }
+ 
+-    // AFBC 输入首帧：把输入格式切到对应版本。初始化时按
+-    // kInputPixelFormat 协商的是线性格式，不切换的话 rkvenc 会把 AFBC
+-    // 缓冲当线性数据读。只允许在任何帧进入 V4L2 队列之前做。
++    // 首帧把 V4L2 输入格式对齐到实际输入的格式：
++    // - AFBC（解码器/相机）切到 YU08/YV08；
++    // - 其它 surface 输入（例如解码器线性 NV12）与初始化协商的
++    //   kInputPixelFormat(ARGB) 不一致时，也直接重协商，避免走 CPU
++    //   FormatConverter（零拷贝 surface 缓冲不能 map，且转换器可能不可用）。
++    uint32_t desired = 0;
+     if (frame->afbc()) {
+-        const uint32_t desired =
+-                frame->afbcV1() ? static_cast<uint32_t>(Fourcc::YV08)
+-                                : static_cast<uint32_t>(Fourcc::YU08);
+-        if (mInputV4L2Fourcc != desired) {
+-            if (mState != State::WAITING_FOR_INPUT_FRAME || mInputQueue->isStreaming()) {
+-                ALOGE("AFBC input format change requested too late");
+-                return false;
+-            }
+-            if (!reconfigureInputFormat(desired)) {
+-                onError();
+-                return false;
+-            }
++        desired = frame->afbcV1() ? static_cast<uint32_t>(Fourcc::YV08)
++                                  : static_cast<uint32_t>(Fourcc::YU08);
++    } else if (frame->pixelFormat() != inputFormat()) {
++        auto fourcc = Fourcc::fromVideoPixelFormat(frame->pixelFormat(), false);
++        if (!fourcc) {
++            fourcc = Fourcc::fromVideoPixelFormat(frame->pixelFormat(), true);
++        }
++        if (fourcc) {
++            desired = fourcc->toV4L2PixFmt();
++        }
++    }
++    if (desired && mInputV4L2Fourcc != desired) {
++        if (mState != State::WAITING_FOR_INPUT_FRAME || mInputQueue->isStreaming()) {
++            ALOGE("Input format change requested too late");
++            return false;
++        }
++        if (!reconfigureInputFormat(desired)) {
++            onError();
++            return false;
+         }
+     }
+ 

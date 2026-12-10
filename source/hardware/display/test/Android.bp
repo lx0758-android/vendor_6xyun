@@ -15,3 +15,25 @@ cc_binary {
         "-Werror",
     ],
 }
+
+// VOP2 AFBC 直出探针（独立 KMS + EGL 测试程序，编译进 vendor 分区）。
+// 链接的是 LLNDK 的 libEGL/libGLESv2 与 vendor 的 libgbm，运行时由
+// ro.hardware.egl 选到 Mesa Panfrost，不依赖 system 分区里的私有库。
+cc_binary {
+    name: "afbc_scanout_test",
+    vendor: true,
+    srcs: [
+        "afbc_scanout_test.c",
+    ],
+    shared_libs: [
+        "libdl",
+        "libdrm",
+        "libgbm",
+        "libEGL",
+        "libGLESv2",
+    ],
+    cflags: [
+        "-Wall",
+        "-Werror",
+    ],
+}

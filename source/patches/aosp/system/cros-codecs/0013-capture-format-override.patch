@@ -1,0 +1,79 @@
+From: 6xyun <6xyun@localhost>
+Subject: [PATCH] cros-codecs: 支持通过环境变量覆盖 CAPTURE fourcc
+
+对应变更：`orangepi-3b-afbc-bringup`（tasks 7.5/7.6 的验证入口）。
+
+cros-codecs 里只有 HEVC Main10 会在 STREAMON 之前把 CAPTURE 预设为 NV15
+（`capture_format_override`），没有对外的选择入口。要验证解码 AFBC 输出
+（YU08/YU10），需要在创建解码器时就能指定 CAPTURE 格式。
+
+本补丁：
+
+- 新增 `CROS_CODECS_CAPTURE_FOURCC`（4 字符）环境变量，读取后填入
+  `capture_format_override`；
+- HEVC 的 Main10 → NV15 预设改为"仅在未显式覆盖时生效"，避免把 AFBC
+  的 YU08/YU10 改回 NV15。
+
+用法（探针/调试）：
+
+```bash
+CROS_CODECS_CAPTURE_FOURCC=YU08 afbc_yuv_decode_scanout_test h264 in.h264 yu08
+```
+
+边界：环境变量只影响 CAPTURE 队列的预设格式；驱动仍会做格式合法性校验，
+不匹配（例如 10bit 源请求 YU08）时会回退到默认的 NV12/NV15。
+
+验证：
+- `m afbc_yuv_decode_scanout_test` 编译通过；
+- 设备上运行时驱动接受 YU08/YU10，日志里 `frame ... fourcc=YU08/YU10`。
+
+---
+
+--- a/src/backend/v4l2/decoder/stateless.rs
++++ b/src/backend/v4l2/decoder/stateless.rs
+@@ -107,6 +107,21 @@
+     pub capture_format_override: Option<Fourcc>,
+ }
+ 
++/// 读取 `CROS_CODECS_CAPTURE_FOURCC` 作为 CAPTURE 覆盖格式（4 字符）。
++///
++/// 厂商扩展/调试用：AFBC 输出需要 YU08/YU10，且必须在 STREAMON 之前设定，
++/// 否则队列已经按 NV12/NV15 分配。C2/shim 可在创建解码器前设置该环境变量。
++fn capture_format_from_env() -> Option<Fourcc> {
++    let value = std::env::var("CROS_CODECS_CAPTURE_FOURCC").ok()?;
++    let bytes = value.as_bytes();
++    if bytes.len() != 4 {
++        return None;
++    }
++    let mut fourcc = [0u8; 4];
++    fourcc.copy_from_slice(bytes);
++    Some(Fourcc::from(&fourcc))
++}
++
+ impl<V: VideoFrame> V4l2StatelessDecoderBackend<V> {
+     pub fn new() -> Result<Self, NewStatelessDecoderError> {
+         Ok(Self {
+@@ -118,7 +133,7 @@
+                 display_resolution: Resolution::from((0, 0)),
+             },
+             frame_counter: 0,
+-            capture_format_override: None,
++            capture_format_override: capture_format_from_env(),
+         })
+     }
+ 
+--- a/src/decoder/stateless/h265/v4l2.rs
++++ b/src/decoder/stateless/h265/v4l2.rs
+@@ -138,8 +138,10 @@
+         // 10bit 时驱动会在 SPS 到达后才把输出切成 NV15，但队列在
+         // STREAMON 时已经按 NV12 分配，无法再改。这里在初始化队列之前
+         // 把 CAPTURE 格式预设成 NV15，让驱动按 10bit 计算 sizeimage。
+-        self.capture_format_override =
+-            if sps.bit_depth_luma_minus8 == 2 { Some(Fourcc::from(b"NV15")) } else { None };
++        // 显式覆盖（环境变量/厂商扩展）优先，避免把 AFBC 的 YU08/YU10 改成 NV15。
++        if self.capture_format_override.is_none() && sps.bit_depth_luma_minus8 == 2 {
++            self.capture_format_override = Some(Fourcc::from(b"NV15"));
++        }
+ 
+         self.new_sequence(sps, Fourcc::from(b"S265"))
+     }

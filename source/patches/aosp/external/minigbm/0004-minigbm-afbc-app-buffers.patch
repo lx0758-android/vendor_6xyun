@@ -1,0 +1,126 @@
+From: 6xyun <6xyun@localhost>
+Subject: [PATCH] minigbm: allocate AFBC for GPU render targets
+
+为 RK3566 的 AFBC 扫描路径打开 gralloc 侧入口：Android 的默认分配入口
+cros_gralloc 不传 modifier，rockchip 后端此前硬编码 LINEAR，导致 AFBC
+永远不可达。
+
+准入条件全部来自设备实测的 usage：
+- 应用窗缓冲：SCANOUT|RENDERING|TEXTURE（0x25，HW_COMPOSER|HW_RENDER|HW_TEXTURE）；
+- SF 的 client target：RENDERING|TEXTURE（0x24）；
+- 截图/区域采样带 SW_READ_OFTEN（实测 0x224），视频带 HW_VIDEO_DECODER，
+  以及 LINEAR/CURSOR/PROTECTED/相机/RenderScript 等用途一律保持线性；
+- 只接受 4 字节/像素的 RGB（ABGR8888/XBGR8888/ARGB8888/XRGB8888），且源宽
+  必须 4 像素对齐：afbc_bo_from_format() 按 4bpp 计算超级块 body，3bpp/2bpp
+  会算错；RK3566/8 的 AFBC 源矩形要求 4px 对齐，HWC 也会拒绝非对齐层；
+  （2bpp/3bpp/2101010 的布局泛化由后续 0005 补丁完成）
+- 沿用 bo->drv->compression（MINIGBM_DEBUG=nocompression 可整体关闭）。
+
+AFBC 路径失败时回退线性，不影响分配成功率。日志按实际结果区分：
+- `afbc: WxH fmt=... use_flags=...`：确实拿到 AFBC；
+- `afbc fallback: ... -> linear`：走兼容路径但后端回退线性（例如宽 >2560）；
+- `afbc skip: ... use_flags=...`：usage 不满足准入。
+三者都是 info 级，仅针对 4bpp RGB 格式，方便在设备上核对 Android 实际下发的 usage。
+
+验证：
+- m libgbm / m libminigbm_gralloc 编译通过；
+- `strings /vendor/lib64/libminigbm_gralloc.so | grep 'afbc'` 能看到日志串；
+- `afbc_scanout_test --policy` 六项全 pass（0x25/0x24 -> AFBC，0x224/linear/
+  15px/2600px -> linear）；
+- logcat 中应用窗与 client target 出现 `afbc:`（use_flags 为 0x25/0x24），
+  截图/采集为 `afbc skip ... 0x224`；
+- MINIGBM_DEBUG=nocompression 时全部回到线性。
+---
+
+diff --git a/rockchip.c b/rockchip.c
+--- a/rockchip.c
++++ b/rockchip.c
+@@ -214,9 +214,88 @@
+ 	return 0;
+ }
+ 
++/*
++ * Android 默认分配入口（cros_gralloc 不传 modifier）。
++ *
++ * 给 GPU 渲染目标启用 AFBC，准入条件全部来自设备实测：
++ *   - 应用窗缓冲：SCANOUT|RENDERING|TEXTURE（0x25，HW_COMPOSER|HW_RENDER|HW_TEXTURE）；
++ *   - SF 的 client target：RENDERING|TEXTURE（0x24）；
++ *   - 截图/区域采样带 SW_READ_OFTEN（实测 0x224），视频带 HW_VIDEO_DECODER，
++ *     以及任何 LINEAR/CURSOR/PROTECTED/相机/RenderScript 用途，一律保持线性；
++ *   - AFBC 缓冲不能被 CPU 映射（见 rockchip_bo_map），准入条件已排除 SW 访问。
++ *
++ * 只接受 4 字节/像素的 RGB：afbc_bo_from_format() 按 4bpp 计算
++ * 超级块 body 大小，3bpp/2bpp 格式（RGB888/BGR565 等）会算出错误的
++ * 布局，必须排除。源宽必须 4 像素对齐：RK3566/8 的 AFBC 源矩形约束，
++ * HWC 也会拒绝非对齐层，提前排除避免白分配。
++ */
++#define ROCKCHIP_AFBC_GPU_TARGET                                                                   \
++	(BO_USE_RENDERING | BO_USE_TEXTURE)
++#define ROCKCHIP_AFBC_FORBIDDEN                                                                    \
++	(BO_USE_LINEAR | BO_USE_CURSOR | BO_USE_PROTECTED | BO_USE_SW_READ_OFTEN |                 \
++	 BO_USE_SW_READ_RARELY | BO_USE_SW_WRITE_OFTEN | BO_USE_SW_WRITE_RARELY |                   \
++	 BO_USE_HW_VIDEO_DECODER | BO_USE_HW_VIDEO_ENCODER | BO_USE_CAMERA_READ |                  \
++	 BO_USE_CAMERA_WRITE | BO_USE_RENDERSCRIPT | BO_USE_GPU_DATA_BUFFER |                      \
++	 BO_USE_SENSOR_DIRECT_DATA | BO_USE_FRONT_RENDERING)
++
++static bool rockchip_afbc_usage_ok(uint64_t use_flags)
++{
++	/* 必须是 GPU 渲染目标（RENDERING|TEXTURE），允许额外带 SCANOUT，
++	 * 但不接受任何其它用途位。 */
++	if ((use_flags & ROCKCHIP_AFBC_GPU_TARGET) != ROCKCHIP_AFBC_GPU_TARGET)
++		return false;
++	if (use_flags & ROCKCHIP_AFBC_FORBIDDEN)
++		return false;
++	return (use_flags & ~(ROCKCHIP_AFBC_GPU_TARGET | BO_USE_SCANOUT)) == 0;
++}
++static bool rockchip_afbc_format_ok(uint32_t format)
++{
++	switch (format) {
++	case DRM_FORMAT_ABGR8888:
++	case DRM_FORMAT_XBGR8888:
++	case DRM_FORMAT_ARGB8888:
++	case DRM_FORMAT_XRGB8888:
++		return true;
++	default:
++		return false;
++	}
++}
++
+ static int rockchip_bo_create(struct bo *bo, uint32_t width, uint32_t height, uint32_t format,
+ 			      uint64_t use_flags)
+ {
++	if (bo->drv->compression && rockchip_afbc_format_ok(format) && (width % 4 == 0)) {
++		if (!rockchip_afbc_usage_ok(use_flags)) {
++			/* 把被拒绝的组合打出来，便于核对 Android 实际下发的 usage。 */
++			drv_logi("afbc skip: fmt=%08x use_flags=0x%016" PRIx64 "\n", format,
++				 use_flags);
++		} else {
++			uint64_t afbc_modifiers[] = { DRM_FORMAT_MOD_ROCKCHIP_AFBC,
++						      DRM_FORMAT_MOD_LINEAR };
++			int ret = rockchip_bo_create_with_modifiers(bo, width, height, format,
++								    afbc_modifiers,
++								    ARRAY_SIZE(afbc_modifiers));
++
++			if (ret == 0) {
++				/* 注意：宽 >2560 时后端会静默回退线性，这里必须按
++				 * 实际 modifier 打印，避免把线性分配误报成 AFBC。 */
++				if (bo->meta.format_modifier == DRM_FORMAT_MOD_ROCKCHIP_AFBC) {
++					drv_logi("afbc: %" PRIu32 "x%" PRIu32
++						 " fmt=%08x use_flags=0x%016" PRIx64 "\n",
++						 width, height, format, use_flags);
++				} else {
++					drv_logi("afbc fallback: %" PRIu32 "x%" PRIu32
++						 " fmt=%08x use_flags=0x%016" PRIx64
++						 " -> linear\n",
++						 width, height, format, use_flags);
++				}
++				return 0;
++			}
++			/* 压缩路径失败不能影响分配成功率，退回线性。 */
++			drv_loge("afbc allocation failed (%d), fall back to linear\n", ret);
++		}
++	}
++
+ 	uint64_t modifiers[] = { DRM_FORMAT_MOD_LINEAR };
+ 	return rockchip_bo_create_with_modifiers(bo, width, height, format, modifiers,
+ 						 ARRAY_SIZE(modifiers));

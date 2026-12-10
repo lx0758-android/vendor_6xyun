@@ -1,0 +1,512 @@
+From: 6xyun <6xyun@localhost>
+Subject: [PATCH] minigbm: 支持解码器 AFBC 输出（YU08/YU10）与自动准入
+
+对应变更：`openspec/changes/orangepi-3b-afbc-bringup`（tasks 7.3 / 7.4 / 10.2）。
+
+解码器 AFBC 输出使用 DRM_FORMAT_YUV420_8BIT/10BIT（YU08/YU10），没有
+线性形态，只有带 AFBC modifier 的布局。本补丁打通 gralloc 侧：
+
+- cros_gralloc：新增 vendor HAL 格式 0x160（8bit）/0x161（10bit），分别
+  映射到 YU08/YU10；与 NV15 的 0x15F 属于同一套约定（minigbm、Codec2、
+  drm_hwcomposer 三方共用）；
+- rockchip 后端注册 YU08/YU10 的解码用途组合
+  （HW_VIDEO_DECODER | SCANOUT | TEXTURE）；
+- 新增 `DRM_FORMAT_MOD_ROCKCHIP_AFBC_YUV`（16x16|SPARSE，不带 YTR）；
+- `afbc_yuv_bo_from_format()` 布局与内核 rkvdec-afbc 补丁一致：
+  - header stride `ALIGN(width,64)`（只用于尺寸计算）；
+  - payload 偏移 `ALIGN(hdr*(ALIGN(h,16)+extra)/16, 4K)`，按 HEVC 的
+    `extra=64` 取大值，同时覆盖 H.264 的 16；
+  - body 每 16x16 超级块 `ALIGN(bpp*256/8,128)`，10bit 为 512B/块；
+  - colmv 附加在 body 之后（`128 * blocks`），与驱动 `sizeimage` 一致；
+  - DRM pitch 写“线性等效宽度” `width*bpp/8`（8bit×1.5、10bit×1.875），
+    不是 header stride：VOP2 用 `pitches*8/bpp` 反推源宽，写错会整屏乱；
+- `rockchip_bo_create()` 对 YU08/YU10：带 HW_VIDEO_DECODER 且无 CPU/
+  LINEAR/CURSOR/PROTECTED/相机用途时自动走 AFBC；否则返回 EINVAL，由
+  Codec2 回退线性 NV12/NV15（这两个格式没有线性形态）；
+- `rockchip_bo_map()` 把 YUV AFBC modifier 也加入拒绝列表；
+- `drv_helpers.c` 登记 YU08/YU10（单平面占位），否则 `drv_bo_new()` 会以
+  `num_planes == 0` 返回 EINVAL；
+- `CrosGralloc4Mapper.cc` 对 `getPlaneLayouts()` 的返回值显式检查，格式漏登记
+  时返回 BAD_VALUE 并打日志，而不是静默返回空布局；
+- `CrosGralloc4Utils.cc` 的 `PlaneLayouts` 表补 YU08/YU10：缺少时
+  `getPlaneLayouts()` 返回 EINVAL、布局为空，HWC 读不到 stride/size，会报
+  `Bad handle metadata` 并把视频层当 client 合成（实测黑屏的直接原因）。
+
+AFBC 平面仲裁（本轮新增）：
+
+- 单 AFBC 平面（Cluster）下，视频 AFBC 和 AFBC client target 不能同时上屏；
+  两者都申请 AFBC 时 HWC 会回退全 client，视频失去 AFBC 扫描；
+- SF client target 由 FramebufferSurface 分配，usage
+  `HW_FB|HW_RENDER|HW_COMPOSER` 经 cros_gralloc 转换后**同样带 SCANOUT**，
+  无法用 SCANOUT 与 app 窗口区分（实测 use_flags=0x25）；
+- 因此把 `GRALLOC_USAGE_HW_FB` 映射成独立的 `BO_USE_CLIENT_TARGET`，
+  `drv_get_combination()` 在匹配格式组合时忽略该提示位，rockchip 后端据此
+  让 client target **默认线性**，把唯一 Cluster 留给视频；app 窗口仍自动
+  AFBC；
+- `debug.minigbm.afbc.client_target=1` 可恢复 client target AFBC（纯 UI /
+  验证 A2 时使用）；
+- `debug.rkvdec.c2.afbc_ui_linear=1` 仍是全局回退：所有 RGB 层线性。
+
+边界：
+
+- 相机/编码输入的 AFBC 格式后续再按需扩展；
+- VOP2 反推的 header stride 是 `ALIGN(width,16)`，解码器写的是
+  `ALIGN(width,64)`；源宽不是 64 的整数倍时需要额外确认（当前 1280/1920/
+  3840 都对齐）；
+- AFBC 帧可见区域从第 4 行开始（MPP offset_y），由 Codec2 通过 C2 crop
+  补偿，gralloc 不处理。
+
+验证：
+- `m libgbm libminigbm_gralloc` 编译通过；
+- `gbm_bo_create_with_modifiers(YU08/YU10, 0x…41)` 拿到 `pitch=w*bpp/8`；
+- `afbc_yuv_decode_scanout_test` 720p/1080p/4K 均正常上屏（tasks 7.6）；
+- 视频 + UI：默认（client_target=0）Cluster 为 YU08/YU10，client target
+  线性落 Esmart，日志为 `afbc skip: client target linear
+  (use_flags=0x100025)`；`client_target=1` 时验证 A2 AFBC 路径。
+
+---
+
+diff --git a/cros_gralloc/cros_gralloc_helpers.cc b/cros_gralloc/cros_gralloc_helpers.cc
+index 4377924..5576abf 100644
+--- a/cros_gralloc/cros_gralloc_helpers.cc
++++ b/cros_gralloc/cros_gralloc_helpers.cc
+@@ -87,6 +87,10 @@ uint32_t cros_gralloc_convert_format(int format)
+ 	/* Vendor-private packed 10-bit 4:2:0; not the same as P010. */
+ 	case HAL_PIXEL_FORMAT_YUV420_10BIT_NV15:
+ 		return DRM_FORMAT_NV15;
++	case HAL_PIXEL_FORMAT_YUV420_8BIT_AFBC:
++		return DRM_FORMAT_YUV420_8BIT;
++	case HAL_PIXEL_FORMAT_YUV420_10BIT_AFBC:
++		return DRM_FORMAT_YUV420_10BIT;
+ 	case HAL_PIXEL_FORMAT_DEPTH_16:
+ 		return DRM_FORMAT_DEPTH16;
+ 	case HAL_PIXEL_FORMAT_DEPTH_24:
+@@ -137,7 +141,9 @@ uint64_t cros_gralloc_convert_usage(uint64_t usage)
+ 	/* HWC wants to use display hardware, but can defer to OpenGL. */
+ 	handle_usage(&usage, GRALLOC_USAGE_HW_COMPOSER, &use_flags,
+ 		     BO_USE_SCANOUT | BO_USE_TEXTURE);
+-	handle_usage(&usage, GRALLOC_USAGE_HW_FB, &use_flags, BO_USE_NONE);
++	/* HW_FB 只出现在 HWC 的 client target 上，单独标记出来，
++	 * 让 rockchip 后端在单 AFBC 平面平台上保持线性。 */
++	handle_usage(&usage, GRALLOC_USAGE_HW_FB, &use_flags, BO_USE_CLIENT_TARGET);
+ 	/*
+ 	 * This flag potentially covers external display for the normal drivers (i915/rockchip) and
+ 	 * usb monitors (evdi/udl). It's complicated so ignore it.
+diff --git a/cros_gralloc/cros_gralloc_helpers.h b/cros_gralloc/cros_gralloc_helpers.h
+index cb83a69..937fb9a 100644
+--- a/cros_gralloc/cros_gralloc_helpers.h
++++ b/cros_gralloc/cros_gralloc_helpers.h
+@@ -44,6 +44,15 @@
+  */
+ #define HAL_PIXEL_FORMAT_YUV420_10BIT_NV15 0x15F
+ 
++/*
++ * Vendor-private HAL pixel formats for the decoder's AFBC output
++ * (DRM_FORMAT_YUV420_8BIT / DRM_FORMAT_YUV420_10BIT). Same contract as NV15:
++ * the number is shared between minigbm, the Codec2 component (which asks for
++ * the block) and drm_hwcomposer (which reads the fourcc/modifier metadata).
++ */
++#define HAL_PIXEL_FORMAT_YUV420_8BIT_AFBC 0x160
++#define HAL_PIXEL_FORMAT_YUV420_10BIT_AFBC 0x161
++
+ struct cros_gralloc_buffer_descriptor {
+ 	uint32_t width;
+ 	uint32_t height;
+diff --git a/cros_gralloc/gralloc4/CrosGralloc4Mapper.cc b/cros_gralloc/gralloc4/CrosGralloc4Mapper.cc
+index 56b92d3..995c80e 100644
+--- a/cros_gralloc/gralloc4/CrosGralloc4Mapper.cc
++++ b/cros_gralloc/gralloc4/CrosGralloc4Mapper.cc
+@@ -510,20 +510,27 @@ Return<void> CrosGralloc4Mapper::get(const cros_gralloc_buffer* crosBuffer,
+                                                        &encodedMetadata);
+     } else if (metadataType == android::gralloc4::MetadataType_PlaneLayouts) {
+         std::vector<PlaneLayout> planeLayouts;
+-        getPlaneLayouts(crosBuffer->get_format(), &planeLayouts);
+-
+-        for (size_t plane = 0; plane < planeLayouts.size(); plane++) {
+-            PlaneLayout& planeLayout = planeLayouts[plane];
+-            planeLayout.offsetInBytes = crosBuffer->get_plane_offset(plane);
+-            planeLayout.strideInBytes = crosBuffer->get_plane_stride(plane);
+-            planeLayout.totalSizeInBytes = crosBuffer->get_plane_size(plane);
+-            planeLayout.widthInSamples =
+-                    crosBuffer->get_width() / planeLayout.horizontalSubsampling;
+-            planeLayout.heightInSamples =
+-                    crosBuffer->get_height() / planeLayout.verticalSubsampling;
+-        }
++        // 格式没登记时必须显式报错：否则会返回空布局，消费端拿不到
++        // stride/size 却看不出原因（HWC 表现为 "Bad handle metadata"）。
++        if (getPlaneLayouts(crosBuffer->get_format(), &planeLayouts) != 0) {
++            ALOGE("Failed to get. Unknown plane layout for format 0x%x",
++                  crosBuffer->get_format());
++            status = android::BAD_VALUE;
++        } else {
++            for (size_t plane = 0; plane < planeLayouts.size(); plane++) {
++                PlaneLayout& planeLayout = planeLayouts[plane];
++                planeLayout.offsetInBytes = crosBuffer->get_plane_offset(plane);
++                planeLayout.strideInBytes = crosBuffer->get_plane_stride(plane);
++                planeLayout.totalSizeInBytes = crosBuffer->get_plane_size(plane);
++                planeLayout.widthInSamples =
++                        crosBuffer->get_width() / planeLayout.horizontalSubsampling;
++                planeLayout.heightInSamples =
++                        crosBuffer->get_height() / planeLayout.verticalSubsampling;
++            }
+ 
+-        status = android::gralloc4::encodePlaneLayouts(planeLayouts, &encodedMetadata);
++            status = android::gralloc4::encodePlaneLayouts(planeLayouts,
++                                                           &encodedMetadata);
++        }
+     } else if (metadataType == android::gralloc4::MetadataType_Crop) {
+         const uint32_t numPlanes = crosBuffer->get_num_planes();
+         const uint32_t w = crosBuffer->get_width();
+diff --git a/cros_gralloc/gralloc4/CrosGralloc4Utils.cc b/cros_gralloc/gralloc4/CrosGralloc4Utils.cc
+index e02c9f3..fca1044 100644
+--- a/cros_gralloc/gralloc4/CrosGralloc4Utils.cc
++++ b/cros_gralloc/gralloc4/CrosGralloc4Utils.cc
+@@ -188,6 +188,44 @@ const std::unordered_map<uint32_t, std::vector<PlaneLayout>>& GetPlaneLayoutsMap
+                              .verticalSubsampling = 1,
+                      }}},
+ 
++                    /*
++                     * 解码器 AFBC 输出（单平面打包 4:2:0）。HWC 通过
++                     * PlaneLayouts 拿 stride/offset/size；缺这一项时
++                     * getPlaneLayouts() 返回 EINVAL、布局为空，HWC 会报
++                     * "Bad handle metadata" 并把这些层当成 client 合成。
++                     */
++                    {DRM_FORMAT_YUV420_8BIT,
++                     {{
++                             .components = {{.type = android::gralloc4::PlaneLayoutComponentType_Y,
++                                             .offsetInBits = 0,
++                                             .sizeInBits = 8},
++                                            {.type = android::gralloc4::PlaneLayoutComponentType_CB,
++                                             .offsetInBits = 8,
++                                             .sizeInBits = 8},
++                                            {.type = android::gralloc4::PlaneLayoutComponentType_CR,
++                                             .offsetInBits = 16,
++                                             .sizeInBits = 8}},
++                             .sampleIncrementInBits = 12,
++                             .horizontalSubsampling = 2,
++                             .verticalSubsampling = 2,
++                     }}},
++
++                    {DRM_FORMAT_YUV420_10BIT,
++                     {{
++                             .components = {{.type = android::gralloc4::PlaneLayoutComponentType_Y,
++                                             .offsetInBits = 0,
++                                             .sizeInBits = 10},
++                                            {.type = android::gralloc4::PlaneLayoutComponentType_CB,
++                                             .offsetInBits = 10,
++                                             .sizeInBits = 10},
++                                            {.type = android::gralloc4::PlaneLayoutComponentType_CR,
++                                             .offsetInBits = 20,
++                                             .sizeInBits = 10}},
++                             .sampleIncrementInBits = 15,
++                             .horizontalSubsampling = 2,
++                             .verticalSubsampling = 2,
++                     }}},
++
+                     {DRM_FORMAT_NV12,
+                      {{
+                               .components = {{.type = android::gralloc4::PlaneLayoutComponentType_Y,
+diff --git a/drv.c b/drv.c
+index b74ed99..0d5d178 100644
+--- a/drv.c
++++ b/drv.c
+@@ -212,6 +212,10 @@ struct combination *drv_get_combination(struct driver *drv, uint32_t format, uin
+ 	if (format == DRM_FORMAT_NONE || use_flags == BO_USE_NONE)
+ 		return 0;
+ 
++	/* BO_USE_CLIENT_TARGET 是给后端的布局提示，不参与格式组合匹配；
++	 * 否则所有后端都会因为多出一个未知位而找不到 combination。 */
++	use_flags &= ~BO_USE_CLIENT_TARGET;
++
+ 	best = NULL;
+ 	uint32_t i;
+ 	for (i = 0; i < drv_array_size(drv->combos); i++) {
+diff --git a/drv.h b/drv.h
+index 38ee79f..d7d7db0 100644
+--- a/drv.h
++++ b/drv.h
+@@ -42,6 +42,10 @@ extern "C" {
+ #define BO_USE_RENDERSCRIPT		(1ull << 17)
+ #define BO_USE_GPU_DATA_BUFFER		(1ull << 18)
+ #define BO_USE_SENSOR_DIRECT_DATA	(1ull << 19)
++/* HWC 的 client target（GRALLOC_USAGE_HW_FB）。它不是普通 app 窗口：
++ * 带 SCANOUT，但只有一个 AFBC 平面时不能占用压缩平面。后端可据此单独
++ * 决定布局；drv_get_combination() 会忽略该位。 */
++#define BO_USE_CLIENT_TARGET		(1ull << 20)
+ 
+ #define BO_USE_ARC_SCREEN_CAP_PROBED	(1ull << 63)
+ 
+diff --git a/drv_helpers.c b/drv_helpers.c
+index 84346cd..6eb6697 100644
+--- a/drv_helpers.c
++++ b/drv_helpers.c
+@@ -111,6 +111,11 @@ static const struct planar_layout *layout_from_format(uint32_t format)
+ 	case DRM_FORMAT_C8:
+ 	case DRM_FORMAT_R8:
+ 	case DRM_FORMAT_RGB332:
++		/* 解码 AFBC 输出：单平面，真实布局由 rockchip 后端的
++		 * afbc_yuv_bo_from_format() 按 AFBC 规则计算，这里只用于
++		 * 让 drv_bo_new()/gbm 知道该格式存在且只有 1 个平面。 */
++	case DRM_FORMAT_YUV420_8BIT:
++	case DRM_FORMAT_YUV420_10BIT:
+ 		return &packed_1bpp_layout;
+ 
+ 	case DRM_FORMAT_R16:
+diff --git a/rockchip.c b/rockchip.c
+index da5b671..8cc281f 100644
+--- a/rockchip.c
++++ b/rockchip.c
+@@ -6,6 +6,7 @@
+ 
+ #ifdef DRV_ROCKCHIP
+ 
++#include <cutils/properties.h>
+ #include <drm_fourcc.h>
+ #include <errno.h>
+ #include <inttypes.h>
+@@ -23,6 +24,11 @@
+ 	DRM_FORMAT_MOD_ARM_AFBC(AFBC_FORMAT_MOD_BLOCK_SIZE_16x16 | AFBC_FORMAT_MOD_SPARSE |        \
+ 				AFBC_FORMAT_MOD_YTR)
+ 
++/* YUV AFBC 不带 YTR/SPLIT：与内核 formats_cluster[] 里 YU08/YU10 的
++ * modifier 组合以及 VOP2 的 vop2_afbc_uv_swap() 行为一致。 */
++#define DRM_FORMAT_MOD_ROCKCHIP_AFBC_YUV                                                           \
++	DRM_FORMAT_MOD_ARM_AFBC(AFBC_FORMAT_MOD_BLOCK_SIZE_16x16 | AFBC_FORMAT_MOD_SPARSE)
++
+ struct rockchip_private_map_data {
+ 	void *cached_addr;
+ 	void *gem_addr;
+@@ -46,6 +52,10 @@ static const uint32_t texture_only_formats[] = { DRM_FORMAT_NV12, DRM_FORMAT_YVU
+  */
+ static const uint32_t video_scanout_formats[] = { DRM_FORMAT_NV15 };
+ 
++/* 解码器 AFBC 输出（vendor HAL 格式 0x160/0x161）：只有 AFBC 形态。 */
++static const uint32_t video_afbc_formats[] = { DRM_FORMAT_YUV420_8BIT,
++					       DRM_FORMAT_YUV420_10BIT };
++
+ /*
+  * AFBC 超级块的 body 按像素位深计算，不同格式族的 bpp 不同：
+  *   2bpp：RGB565/BGR565
+@@ -67,6 +77,48 @@ static uint32_t afbc_pixel_size_from_format(uint32_t format)
+ 	}
+ }
+ 
++/*
++ * 视频解码输出的 AFBC YUV 布局（DRM_FORMAT_YUV420_8BIT/10BIT）。
++ *
++ * 与内核 rkvdec 的 AFBC 布局一致：
++ *   header stride = ALIGN(width, 64)
++ *   payload 偏移  = ALIGN(hdr * (ALIGN(height,16) + extra) / 16, 4K)
++ *   body          = 每 16x16 超级块 ALIGN(bpp*256/8, 128)
++ *   colmv         = 128 * blocks，附加在 body 之后
++ *
++ * extra 由编码格式决定（H.264 16 行、HEVC 64 行），gralloc 不知道编解码器，
++ * 因此按 HEVC 的 64 行分配，同时覆盖两者；驱动会在自己的 payload 偏移写入，
++ * header 自带每个超级块的 payload 偏移，消费端不依赖这里的对齐值。
++ */
++static void afbc_yuv_bo_from_format(struct bo *bo, uint32_t width, uint32_t height,
++				    uint32_t format, uint64_t modifier)
++{
++	const uint32_t hdr_stride = ALIGN(width, 64);
++	const uint32_t aligned_w = ALIGN(width, 16);
++	const uint32_t aligned_h = ALIGN(height, 16);
++	const uint32_t n_blocks = aligned_w * aligned_h / 256;
++	const uint32_t bpp = format == DRM_FORMAT_YUV420_10BIT ? 15 : 12;
++	const uint32_t extra_lines = 64;
++	const uint32_t payload_offset =
++		ALIGN((uint64_t)hdr_stride * (aligned_h + extra_lines) / 16, 4096);
++	const uint32_t body_size = n_blocks * ALIGN(bpp * 256 / 8, 128);
++	const uint32_t colmv = 128 * DIV_ROUND_UP(width, 16) * DIV_ROUND_UP(height, 16);
++
++	/*
++	 * DRM pitch 不是 AFBC 的 header stride：VOP2 用
++	 * `stride_px = pitches * 8 / bpp` 反推源宽度（bpp 为 12/15），
++	 * 再把像素宽度按 16 对齐得到 header stride。因此这里必须写
++	 * “线性等效 pitch” = width * bpp / 8，否则 VOP2 算出的
++	 * header stride（10bit 1920 → 1024）与解码器写入的
++	 * ALIGN(width,64)=1920 不一致，扫描出来就是乱的。
++	 */
++	bo->meta.strides[0] = DIV_ROUND_UP(width * bpp, 8);
++	bo->meta.offsets[0] = 0;
++	bo->meta.sizes[0] = payload_offset + body_size + colmv;
++	bo->meta.total_size = bo->meta.sizes[0];
++	bo->meta.format_modifier = modifier;
++}
++
+ static int afbc_bo_from_format(struct bo *bo, uint32_t width, uint32_t height, uint32_t format,
+ 			       uint64_t modifier)
+ {
+@@ -125,6 +177,11 @@ static int rockchip_init(struct driver *drv)
+ 	drv_add_combinations(drv, texture_only_formats, ARRAY_SIZE(texture_only_formats), &metadata,
+ 			     BO_USE_TEXTURE_MASK);
+ 
++	/* 解码 AFBC 输出：由 Codec2 直接申请 vendor HAL 格式（0x160/0x161），
++	 * 只允许解码/显示/采样用途，不含 CPU 访问。 */
++	drv_add_combinations(drv, video_afbc_formats, ARRAY_SIZE(video_afbc_formats), &metadata,
++			     BO_USE_HW_VIDEO_DECODER | BO_USE_SCANOUT | BO_USE_TEXTURE);
++
+ 	/* NV12 format for camera, display, decoding and encoding. */
+ 	/* Camera ISP supports only NV12 output. */
+ 	drv_modify_combination(drv, DRM_FORMAT_NV12, &metadata,
+@@ -157,7 +214,9 @@ static int rockchip_bo_create_with_modifiers(struct bo *bo, uint32_t width, uint
+ 	struct drm_rockchip_gem_create gem_create = { 0 };
+ 	uint64_t afbc_modifier;
+ 
+-	if (drv_has_modifier(modifiers, count, DRM_FORMAT_MOD_ROCKCHIP_AFBC))
++	if (drv_has_modifier(modifiers, count, DRM_FORMAT_MOD_ROCKCHIP_AFBC_YUV))
++		afbc_modifier = DRM_FORMAT_MOD_ROCKCHIP_AFBC_YUV;
++	else if (drv_has_modifier(modifiers, count, DRM_FORMAT_MOD_ROCKCHIP_AFBC))
+ 		afbc_modifier = DRM_FORMAT_MOD_ROCKCHIP_AFBC;
+ 	else if (drv_has_modifier(modifiers, count, DRM_FORMAT_MOD_CHROMEOS_ROCKCHIP_AFBC))
+ 		afbc_modifier = DRM_FORMAT_MOD_CHROMEOS_ROCKCHIP_AFBC;
+@@ -195,6 +254,14 @@ static int rockchip_bo_create_with_modifiers(struct bo *bo, uint32_t width, uint
+ 		 * driver to store motion vectors.
+ 		 */
+ 		bo->meta.total_size += w_mbs * h_mbs * 128;
++	} else if (format == DRM_FORMAT_YUV420_8BIT || format == DRM_FORMAT_YUV420_10BIT) {
++		/* 解码器 AFBC 输出：没有线性形态，必须带 AFBC modifier。 */
++		if (!afbc_modifier) {
++			errno = EINVAL;
++			drv_loge("YU08/YU10 requires an AFBC modifier\n");
++			return -errno;
++		}
++		afbc_yuv_bo_from_format(bo, width, height, format, afbc_modifier);
+ 	} else if (width <= 2560 && afbc_modifier && bo->drv->compression) {
+ 		/* If the caller has decided they can use AFBC, always
+ 		 * pick that */
+@@ -241,7 +308,8 @@ static int rockchip_bo_create_with_modifiers(struct bo *bo, uint32_t width, uint
+  *
+  * 给 GPU 渲染目标启用 AFBC，准入条件全部来自设备实测：
+  *   - 应用窗缓冲：SCANOUT|RENDERING|TEXTURE（0x25，HW_COMPOSER|HW_RENDER|HW_TEXTURE）；
+- *   - SF 的 client target：RENDERING|TEXTURE（0x24）；
++ *   - SF 的 client target（0x24，无 SCANOUT）默认线性，避免和视频 AFBC
++ *     抢唯一的 Cluster；纯 UI 场景可用 `debug.minigbm.afbc.client_target=1` 开启；
+  *   - 截图/区域采样带 SW_READ_OFTEN（实测 0x224），视频带 HW_VIDEO_DECODER，
+  *     以及任何 LINEAR/CURSOR/PROTECTED/相机/RenderScript 用途，一律保持线性；
+  *   - AFBC 缓冲不能被 CPU 映射（见 rockchip_bo_map），准入条件已排除 SW 访问。
+@@ -263,13 +331,14 @@ static int rockchip_bo_create_with_modifiers(struct bo *bo, uint32_t width, uint
+ 
+ static bool rockchip_afbc_usage_ok(uint64_t use_flags)
+ {
+-	/* 必须是 GPU 渲染目标（RENDERING|TEXTURE），允许额外带 SCANOUT，
+-	 * 但不接受任何其它用途位。 */
++	/* 必须是 GPU 渲染目标（RENDERING|TEXTURE），允许额外带 SCANOUT
++	 * 和 client target 标记，但不接受任何其它用途位。 */
+ 	if ((use_flags & ROCKCHIP_AFBC_GPU_TARGET) != ROCKCHIP_AFBC_GPU_TARGET)
+ 		return false;
+ 	if (use_flags & ROCKCHIP_AFBC_FORBIDDEN)
+ 		return false;
+-	return (use_flags & ~(ROCKCHIP_AFBC_GPU_TARGET | BO_USE_SCANOUT)) == 0;
++	return (use_flags & ~(ROCKCHIP_AFBC_GPU_TARGET | BO_USE_SCANOUT |
++			      BO_USE_CLIENT_TARGET)) == 0;
+ }
+ 
+ /*
+@@ -296,14 +365,96 @@ static bool rockchip_afbc_format_ok(uint32_t format)
+ 	}
+ }
+ 
++/*
++ * 可选：视频 AFBC 打开时把 RGB 层强制成线性。
++ *
++ * RK3566 只有一个 AFBC 平面，如果 app 窗口/client target 也走 AFBC，会和
++ * 视频抢 Cluster；此时视频要么被 GPU 合成（Mesa 支持 YUV AFBC 采样，但要
++ * 实测），要么整帧退化。默认允许 RGB AFBC 共存，交给 HWC/GPU 仲裁；
++ * 出现黑屏等异常时可用 `debug.rkvdec.c2.afbc_ui_linear=1` 强制 UI 线性，
++ * 让视频独占 Cluster。
++ */
++static bool rockchip_afbc_ui_linear_enabled(void)
++{
++	char value[PROPERTY_VALUE_MAX] = { 0 };
++
++	return property_get("debug.rkvdec.c2.afbc_ui_linear", value, "0") > 0 &&
++	       value[0] == '1';
++}
++
++/*
++ * 可选：SF 的 client target 是否走 AFBC。
++ *
++ * client target 由 FramebufferSurface 分配，usage 是
++ * HW_FB|HW_RENDER|HW_COMPOSER，转成 BO 标志后同时带 SCANOUT 和
++ * BO_USE_CLIENT_TARGET，和普通 app 窗口无法用 SCANOUT 区分。
++ *
++ * RK3566 只有一个 AFBC 平面（Cluster）。视频 AFBC 必须独占它，否则
++ * client target 和视频会互相挤占，整帧回退成全 GPU 合成。默认让 client
++ * target 保持线性（落在 Esmart/主平面），app 窗口仍可走 AFBC；纯 UI
++ * 场景需要 A2 扫描时再把本属性设 1。
++ */
++static bool rockchip_afbc_client_target_enabled(void)
++{
++	char value[PROPERTY_VALUE_MAX] = { 0 };
++
++	return property_get("debug.minigbm.afbc.client_target", value, "0") > 0 &&
++	       value[0] == '1';
++}
++
++static bool rockchip_afbc_yuv_format_ok(uint32_t format)
++{
++	return format == DRM_FORMAT_YUV420_8BIT || format == DRM_FORMAT_YUV420_10BIT;
++}
++
++/* YUV AFBC 只给硬件解码器用；任何 CPU 访问/线性/受保护用途都必须拒绝。 */
++#define ROCKCHIP_AFBC_YUV_FORBIDDEN                                                                \
++	(BO_USE_LINEAR | BO_USE_CURSOR | BO_USE_PROTECTED | BO_USE_SW_READ_OFTEN |                 \
++	 BO_USE_SW_READ_RARELY | BO_USE_SW_WRITE_OFTEN | BO_USE_SW_WRITE_RARELY |                   \
++	 BO_USE_CAMERA_READ | BO_USE_CAMERA_WRITE | BO_USE_RENDERSCRIPT | BO_USE_FRONT_RENDERING)
++
+ static int rockchip_bo_create(struct bo *bo, uint32_t width, uint32_t height, uint32_t format,
+ 			      uint64_t use_flags)
+ {
++	if (rockchip_afbc_yuv_format_ok(format)) {
++		uint64_t afbc_modifiers[] = { DRM_FORMAT_MOD_ROCKCHIP_AFBC_YUV };
++		int ret;
++
++		/* 该格式只有本项目的 Codec2 会申请，不再依赖具体 usage 位；
++		 * 只要不带 CPU/LINEAR/受保护等用途就走 AFBC。 */
++		if (!bo->drv->compression || (use_flags & ROCKCHIP_AFBC_YUV_FORBIDDEN)) {
++			/* YU08/YU10 没有线性形态，只能让上层回退 NV12/NV15。 */
++			errno = EINVAL;
++			return -errno;
++		}
++
++		ret = rockchip_bo_create_with_modifiers(bo, width, height, format, afbc_modifiers,
++							ARRAY_SIZE(afbc_modifiers));
++		if (ret) {
++			errno = -ret;
++			return ret;
++		}
++		drv_logi("afbc yuv: %" PRIu32 "x%" PRIu32 " fmt=%08x use_flags=0x%016" PRIx64 "\n",
++			 width, height, format, use_flags);
++		return 0;
++	}
++
+ 	if (bo->drv->compression && rockchip_afbc_format_ok(format) && (width % 4 == 0)) {
+-		if (!rockchip_afbc_usage_ok(use_flags)) {
++		if (rockchip_afbc_ui_linear_enabled()) {
++			/* 显式要求 UI 让位给视频 AFBC 时，RGB 层全部线性。 */
++			drv_logi("afbc skip: RGB linear by afbc_ui_linear (use_flags=0x%016" PRIx64
++				 ")\n",
++				 use_flags);
++		} else if (!rockchip_afbc_usage_ok(use_flags)) {
+ 			/* 把被拒绝的组合打出来，便于核对 Android 实际下发的 usage。 */
+ 			drv_logi("afbc skip: fmt=%08x use_flags=0x%016" PRIx64 "\n", format,
+ 				 use_flags);
++		} else if ((use_flags & BO_USE_CLIENT_TARGET) &&
++			   !rockchip_afbc_client_target_enabled()) {
++			/* A2 client target 默认线性：把唯一的 AFBC 平面留给视频。 */
++			drv_logi("afbc skip: client target linear (use_flags=0x%016" PRIx64
++				 ")\n",
++				 use_flags);
+ 		} else {
+ 			uint64_t afbc_modifiers[] = { DRM_FORMAT_MOD_ROCKCHIP_AFBC,
+ 						      DRM_FORMAT_MOD_LINEAR };
+@@ -346,7 +497,8 @@ static void *rockchip_bo_map(struct bo *bo, struct vma *vma, uint32_t map_flags)
+ 	/* We can only map buffers created with SW access flags, which should
+ 	 * have no modifiers (ie, not AFBC). */
+ 	if (bo->meta.format_modifier == DRM_FORMAT_MOD_CHROMEOS_ROCKCHIP_AFBC ||
+-	    bo->meta.format_modifier == DRM_FORMAT_MOD_ROCKCHIP_AFBC)
++	    bo->meta.format_modifier == DRM_FORMAT_MOD_ROCKCHIP_AFBC ||
++	    bo->meta.format_modifier == DRM_FORMAT_MOD_ROCKCHIP_AFBC_YUV)
+ 		return MAP_FAILED;
+ 
+ 	/*

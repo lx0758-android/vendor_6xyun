@@ -1,0 +1,502 @@
+From: 6xyun <6xyun@localhost>
+Subject: [PATCH] v4l2-encoder: accept AFBC V1/V2 YU08 input
+
+解码器默认输出 AFBC（V2，HAL 格式 0x160）后，app 把解码结果直接渲染到
+编码器输入面（surface/零拷贝转码）时，v4l2_codec2 会把带 AFBC modifier
+的 graphic block 当线性 NV12 处理：`block.map()` 失败（minigbm 禁止 CPU
+map），后续 QBUF 也拿不到正确的 stride/大小。相机（ISP AFBC_V1）是同一类
+问题，只是版本不同。
+
+本补丁把 V1/V2 两条 AFBC 输入都接上：
+
+- Fourcc 增加 `YU08`（V2）与 `YV08`（V1，'Y','V','0','8'）；
+- `getVideoFrameLayout()` 先用 gralloc 元数据里的 HAL 格式判断：
+  - 0x160 = AFBC_V2 YUV420 8bit（解码器）；
+  - 0x162 = AFBC_V1 YUV420 8bit（约定给相机/ISP 用）；
+  - 0x161 = 10bit，VEPU540 不支持，明确拒绝；
+  返回单平面布局（V2 header stride = ALIGN(w,64)，V1 = ALIGN(w,16)）；
+- `InputFrame` 增加 `afbc`/`afbcV1` 标志；`EncodeComponent` 首帧识别到
+  AFBC 时不创建 FormatConverter；
+- `V4L2Encoder::encode()` 在首帧把输入格式重协商为 `YU08`（V2）或
+  `YV08`（V1）；此时还没有任何帧进入 V4L2 队列，可安全地
+  destroy/create input buffers；输出缓冲尺寸受影响时一并重建；
+- `v4L2FormatToVideoFrameLayout()` / `allocatedSizeFromV4L2Format()`
+  对两种 AFBC 特殊处理：使用 S_FMT 的 header stride/sizeimage，不按
+  线性 bpp 反推 coded size；
+- 其余格式（NV12/NV12M/ABGR32）路径保持原逻辑。
+
+依赖：rkvenc 驱动 `kernel/rkvenc-v1/0009`（VEPU540 AFBC V1/V2 输入）。
+
+验证方式：
+- V2：解码 8bit 码流到 AFBC → MediaCodec 转码 → 输出可解码且画面与源一致；
+- V1：等待 ISP/相机或合成 V1 缓冲；`afbc_transcode_test` 的 V2 路径
+  同时可作为线性编码回归。
+
+---
+diff --git a/common/Fourcc.cpp b/common/Fourcc.cpp
+index 7ff9249..a66e081 100644
+--- a/common/Fourcc.cpp
++++ b/common/Fourcc.cpp
+@@ -38,6 +38,8 @@ std::optional<Fourcc> Fourcc::fromUint32(uint32_t fourcc) {
+     case YM16:
+     case MT21:
+     case MM21:
++    case YU08:
++    case YV08:
+         return Fourcc(static_cast<Value>(fourcc));
+     }
+     ALOGV("Unmapped fourcc: %s", fourccToString(fourcc).c_str());
+@@ -180,6 +182,12 @@ VideoPixelFormat Fourcc::toVideoPixelFormat() const {
+     // be mapped to PIXEL_FORMAT_NV12.
+     case MM21:
+         return VideoPixelFormat::NV12;
++    // YU08 是 AFBC 压缩的 YUV420 8bit。它的平面布局不是线性的，但这里
++    // 只需要一个 VideoPixelFormat 用于比较/描述，映射到 NV12；实际 AFBC
++    // 布局由 V4L2Device::v4L2FormatToVideoFrameLayout() 单独处理。
++    case YU08:
++    case YV08:
++        return VideoPixelFormat::NV12;
+     }
+ 
+     ALOGE("Unmapped Fourcc: %s", toString().c_str());
+@@ -212,6 +220,8 @@ std::optional<Fourcc> Fourcc::toSinglePlanar() const {
+     case YUYV:
+     case NV12:
+     case NV21:
++    case YU08:
++    case YV08:
+         return Fourcc(mValue);
+     case YM12:
+         return Fourcc(YU12);
+@@ -245,6 +255,8 @@ bool Fourcc::isMultiPlanar() const {
+     case YUYV:
+     case NV12:
+     case NV21:
++    case YU08:
++    case YV08:
+         return false;
+     case YM12:
+     case YM21:
+diff --git a/common/include/v4l2_codec2/common/Fourcc.h b/common/include/v4l2_codec2/common/Fourcc.h
+index 972a4a3..6e63572 100644
+--- a/common/include/v4l2_codec2/common/Fourcc.h
++++ b/common/include/v4l2_codec2/common/Fourcc.h
+@@ -109,6 +109,14 @@ public:
+         // Maps to V4L2_PIX_FMT_MM21.
+         // It is used for MT8183 hardware video decoder.
+         MM21 = composeFourcc('M', 'M', '2', '1'),
++
++        // AFBC 压缩的 YUV420 8bit（fourcc 与 DRM_FORMAT_YUV420_8BIT 相同）。
++        // rkvenc 用 V4L2_PIX_FMT_YU08 接收解码器输出的 AFBC 缓冲；它没有
++        // 线性布局，CPU 不能 map，布局由 gralloc modifier 决定。
++        YU08 = composeFourcc('Y', 'U', '0', '8'),
++        // AFBC_V1 YUV420 8bit（ISP/相机输出）。V1 的 header 不带 body 偏移，
++        // 编码器驱动必须显式计算 ADR_SRC1，因此与 YU08 分开。
++        YV08 = composeFourcc('Y', 'V', '0', '8'),
+     };
+ 
+     explicit Fourcc(Fourcc::Value fourcc);
+diff --git a/components/EncodeComponent.cpp b/components/EncodeComponent.cpp
+index c0faf9b..af3863b 100644
+--- a/components/EncodeComponent.cpp
++++ b/components/EncodeComponent.cpp
+@@ -38,10 +38,16 @@ using android::hardware::graphics::common::V1_0::BufferUsage;
+ namespace android {
+ 
+ namespace {
++// rkvdec/minigbm 给 AFBC YUV 缓冲用的 vendor HAL 格式（见 minigbm 0006）。
++constexpr uint32_t kHalPixelFormatYuv4208BitAfbc = 0x160;   // V2（解码器）
++constexpr uint32_t kHalPixelFormatYuv42010BitAfbc = 0x161;
++constexpr uint32_t kHalPixelFormatYuv4208BitAfbcV1 = 0x162;  // V1（ISP/相机，约定）
++
+ // Create an input frame from the specified graphic block.
+ std::unique_ptr<VideoEncoder::InputFrame> createInputFrame(
+         const C2ConstGraphicBlock& block, VideoPixelFormat format,
+-        const std::vector<VideoFramePlane>& planes, uint64_t index, int64_t timestamp) {
++        const std::vector<VideoFramePlane>& planes, uint64_t index, int64_t timestamp,
++        bool afbc, bool afbcV1) {
+     std::vector<int> fds;
+     const C2Handle* const handle = block.handle();
+     for (int i = 0; i < handle->numFds; i++) {
+@@ -49,16 +55,43 @@ std::unique_ptr<VideoEncoder::InputFrame> createInputFrame(
+     }
+ 
+     return std::make_unique<VideoEncoder::InputFrame>(std::move(fds), planes, format, index,
+-                                                      timestamp);
++                                                      timestamp, afbc, afbcV1);
+ }
+ }  // namespace
+ 
+ // Get the video frame layout from the specified |inputBlock|.
+ // TODO(dstaessens): Clean up code extracting layout from a C2GraphicBlock.
+ std::optional<std::vector<VideoFramePlane>> getVideoFrameLayout(const C2ConstGraphicBlock& block,
+-                                                                VideoPixelFormat* format) {
++                                                                VideoPixelFormat* format,
++                                                                bool* isAfbc,
++                                                                bool* isAfbcV1) {
+     ALOGV("%s()", __func__);
+ 
++    // AFBC 缓冲在 minigbm 里禁止 CPU map，block.map() 会失败。先用 gralloc
++    // 元数据里的 HAL 格式识别：0x160 是 AFBC YUV420 8bit（rkvdec 输出），
++    // 0x161 是 10bit（VEPU540 不支持，明确拒绝）。
++    {
++        uint32_t width, height, halFormat, stride, generation, igbpSlot;
++        uint64_t usage, igbpId;
++        _UnwrapNativeCodec2GrallocMetadata(block.handle(), &width, &height, &halFormat, &usage,
++                                           &stride, &generation, &igbpId, &igbpSlot);
++        if (halFormat == kHalPixelFormatYuv4208BitAfbc ||
++            halFormat == kHalPixelFormatYuv4208BitAfbcV1) {
++            const bool v1 = (halFormat == kHalPixelFormatYuv4208BitAfbcV1);
++            if (isAfbc) *isAfbc = true;
++            if (isAfbcV1) *isAfbcV1 = v1;
++            *format = VideoPixelFormat::NV12;
++            // 单平面 AFBC：stride 用 header stride，offset 为 0。
++            // V2（解码器）header stride 为 ALIGN(w,64)，V1（ISP）为 ALIGN(w,16)。
++            const uint32_t hdrStride = v1 ? ((width + 15) & ~15u) : ((width + 63) & ~63u);
++            return std::vector<VideoFramePlane>{{hdrStride, 0u, 0u}};
++        }
++        if (halFormat == kHalPixelFormatYuv42010BitAfbc) {
++            ALOGE("10bit AFBC input is not supported by VEPU540");
++            return std::nullopt;
++        }
++    }
++
+     // Get the C2PlanarLayout from the graphics block. The C2GraphicView returned by block.map()
+     // needs to be released before calling getGraphicBlockInfo(), or the lockYCbCr() call will block
+     // Indefinitely.
+@@ -423,6 +456,8 @@ void EncodeComponent::stopTask(::base::WaitableEvent* done) {
+     mInputFormatConverter.reset();
+     mInputPixelFormat = VideoPixelFormat::UNKNOWN;
+     mInputLayout.clear();
++    mInputAfbc = false;
++    mInputAfbcV1 = false;
+ 
+     mEncoder.reset();
+     mOutputBlockPool.reset();
+@@ -480,13 +515,16 @@ void EncodeComponent::queueTask(std::unique_ptr<C2Work> work) {
+     // support the requested input format.
+     if ((mInputPixelFormat == VideoPixelFormat::UNKNOWN) && !work->input.buffers.empty()) {
+         VideoPixelFormat format = VideoPixelFormat::UNKNOWN;
++        bool afbc = false;
+         if (!getVideoFrameLayout(work->input.buffers.front()->data().graphicBlocks().front(),
+-                                 &format)) {
++                                 &format, &afbc)) {
+             ALOGE("Failed to get input block's layout");
+             reportError(C2_CORRUPTED);
+             return;
+         }
+-        if (mEncoder->inputFormat() != format) {
++        // AFBC 输入不能走 FormatConverter（CPU 不能 map）；由 V4L2Encoder 在
++        // 首帧把输入格式重新协商成 YU08。
++        if (!afbc && mEncoder->inputFormat() != format) {
+             ALOG_ASSERT(!mInputFormatConverter);
+             ALOGV("Creating input format convertor (%s)",
+                   videoPixelFormatToString(mEncoder->inputFormat()).c_str());
+@@ -735,8 +773,10 @@ bool EncodeComponent::encode(C2ConstGraphicBlock block, uint64_t index, int64_t
+     if (mInputPixelFormat == VideoPixelFormat::UNKNOWN) {
+         ALOG_ASSERT(mInputLayout.empty());
+         VideoPixelFormat format = VideoPixelFormat::UNKNOWN;
++        bool afbc = false;
++        bool afbcV1 = false;
+         std::optional<std::vector<VideoFramePlane>> inputLayout =
+-                getVideoFrameLayout(block, &format);
++                getVideoFrameLayout(block, &format, &afbc, &afbcV1);
+         if (!inputLayout) {
+             ALOGE("Failed to get input block's layout");
+             reportError(C2_CORRUPTED);
+@@ -744,6 +784,10 @@ bool EncodeComponent::encode(C2ConstGraphicBlock block, uint64_t index, int64_t
+         }
+         mInputPixelFormat = format;
+         mInputLayout = std::move(*inputLayout);
++        mInputAfbc = afbc;
++        mInputAfbcV1 = afbcV1;
++        ALOGV("Input frame format: %s%s%s", videoPixelFormatToString(format).c_str(),
++              afbc ? " (AFBC)" : "", afbcV1 ? " V1" : "");
+     }
+ 
+     // Dynamically adjust framerate based on the frame's timestamp if required.
+@@ -775,8 +819,8 @@ bool EncodeComponent::encode(C2ConstGraphicBlock block, uint64_t index, int64_t
+     if (!updateEncodingParameters()) return false;
+ 
+     // Create an input frame from the graphic block.
+-    std::unique_ptr<VideoEncoder::InputFrame> frame =
+-            createInputFrame(block, mInputPixelFormat, mInputLayout, index, timestamp);
++    std::unique_ptr<VideoEncoder::InputFrame> frame = createInputFrame(
++            block, mInputPixelFormat, mInputLayout, index, timestamp, mInputAfbc, mInputAfbcV1);
+     if (!frame) {
+         ALOGE("Failed to create video frame from input block (index: %" PRIu64
+               ", timestamp: %" PRId64 ")",
+diff --git a/components/VideoEncoder.cpp b/components/VideoEncoder.cpp
+index 8f1044b..137f150 100644
+--- a/components/VideoEncoder.cpp
++++ b/components/VideoEncoder.cpp
+@@ -9,11 +9,13 @@ namespace android {
+ VideoEncoder::InputFrame::InputFrame(std::vector<int>&& fds,
+                                      const std::vector<VideoFramePlane>& planes,
+                                      VideoPixelFormat pixelFormat, uint64_t index,
+-                                     int64_t timestamp)
++                                     int64_t timestamp, bool afbc, bool afbcV1)
+       : mFds(std::move(fds)),
+         mPlanes(planes),
+         mPixelFormat(pixelFormat),
+         mIndex(index),
+-        mTimestamp(timestamp) {}
++        mTimestamp(timestamp),
++        mAfbc(afbc),
++        mAfbcV1(afbcV1) {}
+ 
+ }  // namespace android
+diff --git a/components/include/v4l2_codec2/components/EncodeComponent.h b/components/include/v4l2_codec2/components/EncodeComponent.h
+index 2d40dff..8d733c9 100644
+--- a/components/include/v4l2_codec2/components/EncodeComponent.h
++++ b/components/include/v4l2_codec2/components/EncodeComponent.h
+@@ -34,8 +34,9 @@ class FormatConverter;
+ class VideoEncoder;
+ class EncodeInterface;
+ 
+-std::optional<std::vector<VideoFramePlane>> getVideoFrameLayout(const C2ConstGraphicBlock& block,
+-                                                                VideoPixelFormat* format);
++std::optional<std::vector<VideoFramePlane>> getVideoFrameLayout(
++        const C2ConstGraphicBlock& block, VideoPixelFormat* format,
++        bool* isAfbc = nullptr, bool* isAfbcV1 = nullptr);
+ 
+ std::optional<uint32_t> getVideoFrameStride(VideoPixelFormat format, ui::Size size);
+ 
+@@ -158,6 +159,9 @@ protected:
+     VideoPixelFormat mInputPixelFormat = VideoPixelFormat::UNKNOWN;
+     // Layout of frames sent to V4L2 encoder, determined when the first input frame is queued.
+     std::vector<VideoFramePlane> mInputLayout;
++    // 首帧是否是 AFBC 压缩输入；V2（解码器）切 YU08，V1（ISP）切 YV08。
++    bool mInputAfbc = false;
++    bool mInputAfbcV1 = false;
+ 
+     // The bitrate currently configured on the v4l2 device.
+     uint32_t mBitrate = 0;
+diff --git a/components/include/v4l2_codec2/components/VideoEncoder.h b/components/include/v4l2_codec2/components/VideoEncoder.h
+index 2b1dc52..514c992 100644
+--- a/components/include/v4l2_codec2/components/VideoEncoder.h
++++ b/components/include/v4l2_codec2/components/VideoEncoder.h
+@@ -40,12 +40,17 @@ public:
+     class InputFrame {
+     public:
+         InputFrame(std::vector<int>&& fds, const std::vector<VideoFramePlane>& planes,
+-                   VideoPixelFormat pixelFormat, uint64_t index, int64_t timestamp);
++                   VideoPixelFormat pixelFormat, uint64_t index, int64_t timestamp,
++                   bool afbc = false, bool afbcV1 = false);
+         ~InputFrame() = default;
+ 
+         const std::vector<int>& fds() const { return mFds; }
+         const std::vector<VideoFramePlane>& planes() const { return mPlanes; }
+         VideoPixelFormat pixelFormat() const { return mPixelFormat; }
++        // 输入缓冲是否是 AFBC 压缩的 YUV420；V2（解码器）用 YU08，
++        // V1（ISP/相机）用 YV08，需要在首帧重协商 V4L2 输入格式。
++        bool afbc() const { return mAfbc; }
++        bool afbcV1() const { return mAfbcV1; }
+         uint64_t index() const { return mIndex; }
+         int64_t timestamp() const { return mTimestamp; }
+ 
+@@ -55,6 +60,8 @@ public:
+         VideoPixelFormat mPixelFormat;
+         uint64_t mIndex = 0;
+         int64_t mTimestamp = 0;
++        bool mAfbc = false;
++        bool mAfbcV1 = false;
+     };
+ 
+     using FetchOutputBufferCB =
+diff --git a/v4l2/V4L2Device.cpp b/v4l2/V4L2Device.cpp
+index 0190deb..9ae13c2 100644
+--- a/v4l2/V4L2Device.cpp
++++ b/v4l2/V4L2Device.cpp
+@@ -1829,6 +1829,13 @@ ui::Size V4L2Device::allocatedSizeFromV4L2Format(const struct v4l2_format& forma
+             return codedSize;
+         }
+         frameFormat = frameFourcc->toVideoPixelFormat();
++
++        // AFBC YU08 没有线性布局，不能按 "sizeimage / bpp" 反推 coded size；
++        // 直接返回协商出来的可见尺寸。
++        if (pixFmt == static_cast<uint32_t>(Fourcc::YU08) ||
++            pixFmt == static_cast<uint32_t>(Fourcc::YV08)) {
++            return visibleSize;
++        }
+     } else {
+         bytesPerLine = base::checked_cast<int>(format.fmt.pix.bytesperline);
+         sizeimage = base::checked_cast<int>(format.fmt.pix.sizeimage);
+@@ -2011,6 +2018,18 @@ std::optional<VideoFrameLayout> V4L2Device::v4L2FormatToVideoFrameLayout(
+     }
+     const v4l2_pix_format_mplane& pixMp = format.fmt.pix_mp;
+     const uint32_t& pixFmt = pixMp.pixelformat;
++
++    // AFBC YU08：单个 DMABUF 平面，包含 header/body/colmv；没有线性 stride，
++    // 也不能映射。直接采用 S_FMT 协商出的 bytesperline/sizeimage。
++    if (pixFmt == static_cast<uint32_t>(Fourcc::YU08) ||
++        pixFmt == static_cast<uint32_t>(Fourcc::YV08)) {
++        std::vector<VideoFramePlane> afbcPlanes;
++        afbcPlanes.push_back(VideoFramePlane{pixMp.plane_fmt[0].bytesperline, 0u,
++                                             pixMp.plane_fmt[0].sizeimage});
++        return VideoFrameLayout{VideoPixelFormat::NV12, ui::Size(pixMp.width, pixMp.height),
++                                std::move(afbcPlanes), false};
++    }
++
+     const auto videoFourcc = Fourcc::fromV4L2PixFmt(pixFmt);
+     if (!videoFourcc) {
+         ALOGE("Failed to convert pixel format to VideoPixelFormat: %s",
+diff --git a/v4l2/V4L2Encoder.cpp b/v4l2/V4L2Encoder.cpp
+index 5644272..da259d4 100644
+--- a/v4l2/V4L2Encoder.cpp
++++ b/v4l2/V4L2Encoder.cpp
+@@ -129,6 +129,25 @@ bool V4L2Encoder::encode(std::unique_ptr<InputFrame> frame) {
+         return false;
+     }
+ 
++    // AFBC 输入首帧：把输入格式切到对应版本。初始化时按
++    // kInputPixelFormat 协商的是线性格式，不切换的话 rkvenc 会把 AFBC
++    // 缓冲当线性数据读。只允许在任何帧进入 V4L2 队列之前做。
++    if (frame->afbc()) {
++        const uint32_t desired =
++                frame->afbcV1() ? static_cast<uint32_t>(Fourcc::YV08)
++                                : static_cast<uint32_t>(Fourcc::YU08);
++        if (mInputV4L2Fourcc != desired) {
++            if (mState != State::WAITING_FOR_INPUT_FRAME || mInputQueue->isStreaming()) {
++                ALOGE("AFBC input format change requested too late");
++                return false;
++            }
++            if (!reconfigureInputFormat(desired)) {
++                onError();
++                return false;
++            }
++        }
++    }
++
+     mEncodeRequests.push(EncodeRequest(std::move(frame)));
+ 
+     // If we were waiting for encode requests, start encoding again.
+@@ -476,7 +495,7 @@ void V4L2Encoder::onDrainDone(bool done) {
+ bool V4L2Encoder::configureInputFormat(VideoPixelFormat inputFormat, uint32_t stride) {
+     ALOGV("%s()", __func__);
+     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
+-    ALOG_ASSERT(mState == State::UNINITIALIZED);
++    ALOG_ASSERT(mState == State::UNINITIALIZED || mState == State::WAITING_FOR_INPUT_FRAME);
+     ALOG_ASSERT(!mInputQueue->isStreaming());
+     ALOG_ASSERT(!isEmpty(mVisibleSize));
+ 
+@@ -508,15 +527,38 @@ bool V4L2Encoder::configureInputFormat(VideoPixelFormat inputFormat, uint32_t st
+         return false;
+     }
+ 
++    return finishConfigureInputFormat(*format);
++}
++
++bool V4L2Encoder::configureInputFormat(uint32_t fourcc, uint32_t stride) {
++    ALOGV("%s(%s)", __func__, fourccToString(fourcc).c_str());
++    ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
++    ALOG_ASSERT(mState == State::UNINITIALIZED || mState == State::WAITING_FOR_INPUT_FRAME);
++    ALOG_ASSERT(!mInputQueue->isStreaming());
++    ALOG_ASSERT(!isEmpty(mVisibleSize));
++
++    auto format = mInputQueue->setFormat(fourcc, mVisibleSize, 0, stride);
++    if (!format) {
++        ALOGE("Failed to set input format to %s", fourccToString(fourcc).c_str());
++        return false;
++    }
++
++    return finishConfigureInputFormat(*format);
++}
++
++bool V4L2Encoder::finishConfigureInputFormat(const struct v4l2_format& format) {
++    ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
++
+     // Check whether the negotiated input format is valid. The coded size might be adjusted to match
+     // encoder minimums, maximums and alignment requirements of the currently selected formats.
+-    auto layout = V4L2Device::v4L2FormatToVideoFrameLayout(*format);
++    auto layout = V4L2Device::v4L2FormatToVideoFrameLayout(format);
+     if (!layout) {
+         ALOGE("Invalid input layout");
+         return false;
+     }
+ 
+     mInputLayout = layout.value();
++    mInputV4L2Fourcc = format.fmt.pix_mp.pixelformat;
+     if (!contains(Rect(mInputLayout->mCodedSize.width, mInputLayout->mCodedSize.height),
+                   Rect(mVisibleSize.width, mVisibleSize.height))) {
+         ALOGE("Input size %s exceeds encoder capability, encoder can handle %s",
+@@ -526,7 +568,7 @@ bool V4L2Encoder::configureInputFormat(VideoPixelFormat inputFormat, uint32_t st
+ 
+     // Calculate the input coded size from the format.
+     // TODO(dstaessens): How is this different from mInputLayout->coded_size()?
+-    mInputCodedSize = V4L2Device::allocatedSizeFromV4L2Format(*format);
++    mInputCodedSize = V4L2Device::allocatedSizeFromV4L2Format(format);
+ 
+     // Configuring the input format might cause the output buffer size to change.
+     auto outputFormat = mOutputQueue->getFormat();
+@@ -587,6 +629,34 @@ bool V4L2Encoder::configureInputFormat(VideoPixelFormat inputFormat, uint32_t st
+     return true;
+ }
+ 
++bool V4L2Encoder::reconfigureInputFormat(uint32_t fourcc) {
++    ALOGV("%s(%s)", __func__, fourccToString(fourcc).c_str());
++    ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
++    ALOG_ASSERT(mState == State::WAITING_FOR_INPUT_FRAME);
++    ALOG_ASSERT(!mInputQueue->isStreaming());
++
++    const uint32_t oldOutputBufferSize = mOutputBufferSize;
++
++    destroyInputBuffers();
++    if (!configureInputFormat(fourcc, 0)) {
++        ALOGE("Failed to reconfigure input format to %s", fourccToString(fourcc).c_str());
++        return false;
++    }
++    if (!createInputBuffers()) {
++        return false;
++    }
++
++    // 输入格式变化可能影响 CAPTURE 尺寸；首帧之前重建输出缓冲是安全的。
++    if (mOutputBufferSize != oldOutputBufferSize) {
++        destroyOutputBuffers();
++        if (!createOutputBuffers()) {
++            return false;
++        }
++    }
++
++    return true;
++}
++
+ bool V4L2Encoder::configureOutputFormat(C2Config::profile_t outputProfile) {
+     ALOGV("%s()", __func__);
+     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
+diff --git a/v4l2/include/v4l2_codec2/v4l2/V4L2Encoder.h b/v4l2/include/v4l2_codec2/v4l2/V4L2Encoder.h
+index a7e482e..661db43 100644
+--- a/v4l2/include/v4l2_codec2/v4l2/V4L2Encoder.h
++++ b/v4l2/include/v4l2_codec2/v4l2/V4L2Encoder.h
+@@ -18,6 +18,8 @@
+ #include <v4l2_codec2/common/Common.h>
+ #include <v4l2_codec2/components/VideoEncoder.h>
+ 
++struct v4l2_format;
++
+ namespace android {
+ 
+ struct BitstreamBuffer;
+@@ -93,6 +95,13 @@ private:
+ 
+     // Configure input format on the V4L2 device.
+     bool configureInputFormat(VideoPixelFormat inputFormat, uint32_t stride);
++    // Configure input format directly from a V4L2 fourcc (AFBC YU08 输入)。
++    bool configureInputFormat(uint32_t fourcc, uint32_t stride);
++    // 完成一次已协商格式的布局、可见矩形与输出尺寸检查。
++    bool finishConfigureInputFormat(const struct v4l2_format& format);
++    // 首帧发现是 AFBC 输入时，把输入格式重新协商成 |fourcc|。只允许在
++    // 还没有帧进入 V4L2 队列时调用。
++    bool reconfigureInputFormat(uint32_t fourcc);
+     // Configure output format on the V4L2 device.
+     bool configureOutputFormat(C2Config::profile_t outputProfile);
+     // Configure required and optional controls on the V4L2 device.
+@@ -155,6 +164,8 @@ private:
+     ui::Size mInputCodedSize;
+     // The input layout configured on the V4L2 device.
+     std::optional<VideoFrameLayout> mInputLayout;
++    // 当前 V4L2 输入 fourcc（AFBC 时是 YU08，用于首帧比较/重协商）。
++    uint32_t mInputV4L2Fourcc = 0;
+     // Required output buffer byte size.
+     uint32_t mOutputBufferSize = 0;
+ 

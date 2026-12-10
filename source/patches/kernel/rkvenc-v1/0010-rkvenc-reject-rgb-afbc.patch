@@ -1,0 +1,72 @@
+From: 6xyun <6xyun@localhost>
+Subject: [PATCH] rkvenc: reject RGB AFBC (AB08)
+
+VEPU541 对 RGB AFBC 仅支持 Rockchip 私有的 V2 规格（payload offset 在 header
+首地址前 32 位）。本项目 GPU（Panfrost/Mesa）只输出标准 ARM AFBC，无法生成
+V2 输入缓冲；标准 ARM AFBC 直接编码会 `RKVENC encode timed out`。
+
+驱动识别 AB08，但 s_fmt 返回 -EINVAL，try_fmt 回退 ABGR32。录屏/UI 编码走
+线性 RGBA（硬件 CSC）。
+
+---
+diff --git a/drivers/media/platform/rockchip/rkvenc/rkvenc-v4l2.c b/drivers/media/platform/rockchip/rkvenc/rkvenc-v4l2.c
+diff --git a/drivers/media/platform/rockchip/rkvenc/rkvenc-v4l2.c b/drivers/media/platform/rockchip/rkvenc/rkvenc-v4l2.c
+index e27957931d98..ceee5545fbbc 100644
+--- a/drivers/media/platform/rockchip/rkvenc/rkvenc-v4l2.c
++++ b/drivers/media/platform/rockchip/rkvenc/rkvenc-v4l2.c
+@@ -47,6 +47,12 @@ static inline struct rkvenc_ctx *fh_to_rkvenc_ctx(void *priv)
+  */
+ #define V4L2_PIX_FMT_YUV420_8BIT_AFBC		v4l2_fourcc('Y', 'U', '0', '8')
+ #define V4L2_PIX_FMT_YUV420_8BIT_AFBC_V1	v4l2_fourcc('Y', 'V', '0', '8')
++/*
++ * RGB AFBC（ABGR8888）：VEPU541 对此仅支持 Rockchip 私有的 V2 规格。
++ * 本项目 GPU（Panfrost/Mesa）只输出标准 ARM AFBC，无法生成 V2 输入缓冲。
++ * 因此驱动识别该格式但拒绝：s_fmt 返回 -EINVAL，try_fmt 回退 ABGR32。
++ */
++#define V4L2_PIX_FMT_ABGR8888_AFBC		v4l2_fourcc('A', 'B', '0', '8')
+ 
+ struct rkvenc_fmt {
+ 	u32 fourcc;
+@@ -60,6 +66,8 @@ static const struct rkvenc_fmt rkvenc_output_fmts[] = {
+ 	{ V4L2_PIX_FMT_NV12M, 2 },
+ 	{ V4L2_PIX_FMT_YUV420_8BIT_AFBC, 1 },
+ 	{ V4L2_PIX_FMT_YUV420_8BIT_AFBC_V1, 1 },
++	/* VEPU541 的 RGB AFBC 仅支持私有 V2；本项目 GPU 无法生成，识别后拒绝。 */
++	{ V4L2_PIX_FMT_ABGR8888_AFBC, 1 },
+ };
+ 
+ /* CAPTURE (coded) formats. */
+@@ -888,6 +896,14 @@ static void rkvenc_try_fmt_vid_out(struct rkvenc_ctx *ctx, struct v4l2_format *f
+ 	const struct rkvenc_fmt *fmt;
+ 	u32 bpl;
+ 
++	/* VEPU541 的 RGB AFBC 仅支持私有 V2；本项目 GPU 只输出标准 ARM AFBC，
++	 * 无法生成 V2。try_fmt 不能失败，这里回退线性 ABGR32，拒绝在 s_fmt。 */
++	if (pix->pixelformat == V4L2_PIX_FMT_ABGR8888_AFBC) {
++		dev_warn_ratelimited(ctx->dev->dev,
++				     "RGB AFBC (AB08) is not supported, fall back to ABGR32\n");
++		pix->pixelformat = V4L2_PIX_FMT_ABGR32;
++	}
++
+ 	fmt = rkvenc_find_fmt(rkvenc_output_fmts,
+ 			      ARRAY_SIZE(rkvenc_output_fmts),
+ 			      pix->pixelformat);
+@@ -993,6 +1009,18 @@ static int rkvenc_s_fmt_vid_out(struct file *file, void *priv,
+ 	if (vb2_is_busy(vq))
+ 		return -EBUSY;
+ 
++	/*
++	 * VEPU541 的 RGB AFBC 仅支持 Rockchip 私有 V2 规格（payload offset
++	 * 在 header 首地址前 32 位）。本项目 GPU（Panfrost/Mesa）只输出标准
++	 * ARM AFBC，无法生成 V2 输入缓冲；接受它会让硬件 encode 超时。
++	 * 因此直接拒绝，回退线性 RGBA（硬件 CSC）。
++	 */
++	if (f->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_ABGR8888_AFBC) {
++		dev_err(ctx->dev->dev,
++			"RGB AFBC (AB08) is not supported: VEPU541 only accepts Rockchip private AFBC_V2, but Panfrost/Mesa produces standard ARM AFBC; use linear RGBA (ABGR32)\n");
++		return -EINVAL;
++	}
++
+ 	rkvenc_try_fmt_vid_out(ctx, f);
+ 	ctx->src_fourcc = f->fmt.pix_mp.pixelformat;
+ 	ctx->src_num_planes = f->fmt.pix_mp.num_planes;

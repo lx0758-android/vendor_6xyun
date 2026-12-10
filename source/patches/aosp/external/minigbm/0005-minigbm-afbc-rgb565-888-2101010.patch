@@ -1,0 +1,118 @@
+From: 6xyun <6xyun@localhost>
+Subject: [PATCH] minigbm: AFBC 布局按 bpp 泛化，10-bit RGB 增加线性组合
+
+对应变更：`openspec/changes/orangepi-3b-afbc-bringup`（tasks 2.8 / 3.7）。
+
+0004 只放开 4bpp RGB（8888）的 AFBC，理由是 `afbc_bo_from_format()` 把
+超级块 body 写死成 4 字节/像素。本补丁把布局按格式位深泛化：
+
+- 2bpp：RGB565/BGR565；3bpp：RGB888/BGR888；4bpp：8888 与 2101010；
+- header 块固定 16B，header stride 仍是 `ALIGN(width,16) * bpp`
+  （与 VOP2 的 `pitches*8/bpp` 反推一致）。
+
+同时给 `scanout_render_formats[]` 补 ABGR/XBGR2101010 的线性组合，让
+Android `RGBA_1010102`（映射到 `DRM_FORMAT_ABGR2101010`）能被分配。
+
+**自动 AFBC 准入仍然只对 8888 族生效。** 2026-12-08 在 RK3566 +
+Panfrost + VOP2 上实测（`afbc_scanout_test --cluster-only --format ...`）：
+
+| 格式 | GPU 写入/自检 | VOP2 扫描 |
+| --- | --- | --- |
+| ABGR/XBGR/ARGB/XRGB8888 | pass | 正常 |
+| RGB565 | pass | 花屏 |
+| BGR888 | pass | 上下颠倒 |
+| ABGR2101010 | pass | 上下颠倒 |
+| XBGR2101010 | FBO 不完整（0x8cd6） | 无法提交 |
+
+也就是 Mesa 的写布局与 VOP2 的 16/24/10-bit AFBC 解码还没有对齐。定位前
+自动准入必须回退线性，避免"分配成功、显示错误"；探针仍可用显式
+`--modifier` 继续做硬件实验。
+
+验证：
+- `m libgbm libminigbm_gralloc` 编译通过；
+- `afbc_scanout_test --policy`：8888 仍是 afbc，565/888/2101010 四项为
+  linear（auto-off），其余用例结果不变；
+- 显式 `--modifier 0x0800000000000051 --format rgb565` 可复现上表结论。
+
+---
+
+--- a/rockchip.c
++++ b/rockchip.c
+@@ -29,6 +29,8 @@
+ };
+ 
+ static const uint32_t scanout_render_formats[] = { DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888,
++						   DRM_FORMAT_ABGR2101010,
++						   DRM_FORMAT_XBGR2101010,
+ 						   DRM_FORMAT_BGR888,	DRM_FORMAT_RGB565,
+ 						   DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888 };
+ 
+@@ -44,11 +46,31 @@
+  */
+ static const uint32_t video_scanout_formats[] = { DRM_FORMAT_NV15 };
+ 
++/*
++ * AFBC 超级块的 body 按像素位深计算，不同格式族的 bpp 不同：
++ *   2bpp：RGB565/BGR565
++ *   3bpp：RGB888/BGR888
++ *   4bpp：ABGR8888/XBGR8888/ARGB8888/XRGB8888、ABGR2101010/XBGR2101010 等
++ * header 块固定 16 字节，与 bpp 无关。
++ */
++static uint32_t afbc_pixel_size_from_format(uint32_t format)
++{
++	switch (format) {
++	case DRM_FORMAT_RGB565:
++	case DRM_FORMAT_BGR565:
++		return 2;
++	case DRM_FORMAT_RGB888:
++	case DRM_FORMAT_BGR888:
++		return 3;
++	default:
++		return 4;
++	}
++}
++
+ static int afbc_bo_from_format(struct bo *bo, uint32_t width, uint32_t height, uint32_t format,
+ 			       uint64_t modifier)
+ {
+-	/* We've restricted ourselves to four bytes per pixel. */
+-	const uint32_t pixel_size = 4;
++	const uint32_t pixel_size = afbc_pixel_size_from_format(format);
+ 
+ 	const uint32_t clump_width = 4;
+ 	const uint32_t clump_height = 4;
+@@ -224,10 +246,11 @@
+  *     以及任何 LINEAR/CURSOR/PROTECTED/相机/RenderScript 用途，一律保持线性；
+  *   - AFBC 缓冲不能被 CPU 映射（见 rockchip_bo_map），准入条件已排除 SW 访问。
+  *
+- * 只接受 4 字节/像素的 RGB：afbc_bo_from_format() 按 4bpp 计算
+- * 超级块 body 大小，3bpp/2bpp 格式（RGB888/BGR565 等）会算出错误的
+- * 布局，必须排除。源宽必须 4 像素对齐：RK3566/8 的 AFBC 源矩形约束，
+- * HWC 也会拒绝非对齐层，提前排除避免白分配。
++ * 自动准入只对 8888 族 RGB（ABGR/XBGR/ARGB/XRGB8888）生效；2bpp/3bpp/10bit
++ * 的布局已在 afbc_bo_from_format() 里按 bpp 泛化，但设备实测与 VOP2 解码
++ * 不一致，暂不自动启用（详见 rockchip_afbc_format_ok 的说明）。
++ * 源宽必须 4 像素对齐：RK3566/8 的 AFBC 源矩形约束，HWC 也会拒绝非对齐层，
++ * 提前排除避免白分配。
+  */
+ #define ROCKCHIP_AFBC_GPU_TARGET                                                                   \
+ 	(BO_USE_RENDERING | BO_USE_TEXTURE)
+@@ -248,6 +271,18 @@
+ 		return false;
+ 	return (use_flags & ~(ROCKCHIP_AFBC_GPU_TARGET | BO_USE_SCANOUT)) == 0;
+ }
++
++/*
++ * 可自动走 AFBC 的 RGB 格式。
++ *
++ * 布局层面 2bpp/3bpp/4bpp 已由 afbc_pixel_size_from_format() 支持，但设备实测
++ * （2026-12-08，RK3566）只有 8888 族与 VOP2 解码完全一致：
++ *   - RGB565：GPU 写入/读回正确，VOP2 扫描花屏；
++ *   - BGR888、ABGR2101010：GPU 写入/读回正确，VOP2 扫描上下颠倒；
++ *   - XBGR2101010：Panfrost 无法完成 FBO（GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT）。
++ * 说明 Mesa 的写布局与 VOP2 的 16/24/10bit AFBC 解码尚未对齐，定位前不允许
++ * 自动分配，避免"分配成功但显示错误"。探针仍可用 --modifier 显式构造这些格式。
++ */
+ static bool rockchip_afbc_format_ok(uint32_t format)
+ {
+ 	switch (format) {

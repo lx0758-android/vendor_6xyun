@@ -94,13 +94,16 @@ private:
     };
     void finishPendingWork(uint64_t frameIndex, uint64_t timestamp,
                            const std::shared_ptr<C2GraphicBlock>& block, uint32_t width,
-                           uint32_t height);
+                           uint32_t height, uint32_t cropTop);
 
     DstLayout mDstLayout;
     std::shared_ptr<IntfImpl> mIntf;
     RkvdecDecoder* mDecoder;
     bool mIsHevc;
     bool mMain10;
+    // 解码 AFBC 输出（debug.rkvdec.c2.afbc）：C2 直接申请 YU08/YU10 的
+    // Surface GraphicBlock，按 crop 交付，不经过 RGA/CPU。
+    bool mAfbc;
     uint32_t mDirectHalFormat;
     bool mSignalledError;
     bool mSignalledEos;
@@ -174,7 +177,7 @@ private:
     std::shared_ptr<C2GraphicBlock> takeExternalBlock(uint64_t token);
     void finishDirectFrame(uint64_t frameIndex, uint64_t timestamp,
                            const std::shared_ptr<C2GraphicBlock>& block, uint32_t width,
-                           uint32_t height);
+                           uint32_t height, uint32_t cropTop);
 
     RkvdecC2Decoder(const RkvdecC2Decoder&) = delete;
     RkvdecC2Decoder& operator=(const RkvdecC2Decoder&) = delete;

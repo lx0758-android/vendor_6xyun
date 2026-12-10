@@ -1,0 +1,217 @@
+From: 6xyun <6xyun@localhost>
+Subject: [PATCH] drm_hwcomposer: 按格式+modifier 选面并把 AFBC 限制到 overlay
+
+对应变更：`openspec/changes/orangepi-3b-afbc-bringup`（tasks 7.5 / 7.7 / 10.1）。
+
+本补丁合并原先的 0002（AFBC modifier 选面）与 0005（AFBC 只允许 overlay）。
+两者都在改 `DrmPlane`，分开存放时后一个补丁会改变前一个补丁的上下文，
+导致 `git apply --reverse --check` 失效，破坏补丁的幂等重放；合并后同一
+文件只由一个补丁负责。
+
+drm_hwcomposer 之前只比较 fourcc，不看缓冲的 DRM modifier。RK3566 的
+Cluster 平面只接受 AFBC、主平面只接受线性，一旦缓冲带 AFBC 而平面选择
+不看 modifier，test commit 会失败并整屏退回 CLIENT 合成（不崩溃，但
+AFBC 完全白费）。
+
+改动：
+
+- `DrmPlane::Init()` 解析平面的 IN_FORMATS blob，缓存
+  (fourcc, modifier) 组合；层校验改为按两者联合匹配，平面没有 IN_FORMATS
+  时保持旧行为；
+- AFBC 层额外要求源宽度 4 像素对齐（RK3566/8 的硬件限制），不满足就让该层
+  走 GPU 合成，避免驱动静默裁剪出缺列画面；
+- 带 AFBC modifier 的层只能分配到 `DRM_PLANE_TYPE_OVERLAY`：RK3566/RK3568
+  只有 Cluster overlay 能扫描 AFBC，IN_FORMATS 解析异常/缺失时主平面可能
+  “看起来支持”，实测会被分到 Esmart0 后整层丢失；
+- 拒绝时打印 modifier 与平面 id，便于定位平面归属。
+
+验证：
+
+- `m hwcomposer.drm`（或 `m vendorimage`）编译通过；
+- 设备上 AFBC 应用窗层由 Cluster0 输出（`vop2/summary` 显示
+  `AB24[AFBC]`），线性层落主平面；
+- 播放全屏视频：video 在 `Cluster0`，主平面是线性 client target，画面正常；
+- 关闭 AFBC（`MINIGBM_DEBUG=nocompression`）后行为与引入前一致。
+
+---
+
+diff --git a/drm/DrmPlane.cpp b/drm/DrmPlane.cpp
+index dc8ec8d..aa16dc8 100644
+--- a/drm/DrmPlane.cpp
++++ b/drm/DrmPlane.cpp
+@@ -16,9 +16,12 @@
+ 
+ #include "DrmPlane.h"
+ 
++#include <drm_fourcc.h>
++
+ #include <algorithm>
+ #include <cerrno>
+ #include <cinttypes>
++#include <cmath>
+ #include <cstdint>
+ 
+ #include "bufferinfo/BufferInfoGetter.h"
+@@ -123,6 +126,7 @@ auto DrmPlane::CreateInstance(DrmDevice &dev, uint32_t plane_id)
+ int DrmPlane::Init() {
+   // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+   formats_ = {plane_->formats, plane_->formats + plane_->count_formats};
++  ParseInFormats();
+ 
+   DrmProperty p;
+ 
+@@ -310,6 +314,73 @@ static uint64_t ToDrmRotation(LayerTransform transform) {
+   return rotation;
+ }
+ 
++bool DrmPlane::IsAfbcModifier(uint64_t modifier) {
++  return fourcc_mod_is_vendor(modifier, ARM) &&
++         (((modifier >> 52) & 0xf) == DRM_FORMAT_MOD_ARM_TYPE_AFBC);
++}
++
++void DrmPlane::ParseInFormats() {
++  DrmProperty prop;
++  if (!GetPlaneProperty("IN_FORMATS", prop, Presence::kOptional)) {
++    return;
++  }
++  auto blob_id = prop.GetValue();
++  if (!blob_id) {
++    return;
++  }
++
++  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
++  drmModePropertyBlobPtr blob = drmModeGetPropertyBlob(
++      *drm_->GetFd(), static_cast<uint32_t>(*blob_id));
++  if (blob == nullptr || blob->length < sizeof(drm_format_modifier_blob)) {
++    if (blob != nullptr) {
++      drmModeFreePropertyBlob(blob);
++    }
++    return;
++  }
++
++  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
++  const auto *head =
++      static_cast<const drm_format_modifier_blob *>(blob->data);
++  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
++  const auto *formats = reinterpret_cast<const uint32_t *>(
++      // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
++      static_cast<const char *>(blob->data) + head->formats_offset);
++  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
++  const auto *modifiers = reinterpret_cast<const drm_format_modifier *>(
++      // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
++      static_cast<const char *>(blob->data) + head->modifiers_offset);
++
++  for (uint32_t m = 0; m < head->count_modifiers; m++) {
++    for (uint32_t bit = 0; bit < 64; bit++) {
++      if ((modifiers[m].formats & (1ULL << bit)) == 0) {
++        continue;
++      }
++      const uint32_t idx = modifiers[m].offset + bit;
++      if (idx >= head->count_formats) {
++        continue;
++      }
++      format_modifiers_.emplace_back(formats[idx], modifiers[m].modifier);
++    }
++  }
++  has_in_formats_ = true;
++  ALOGV("Plane %d parsed %zu format/modifier pairs", GetId(),
++        format_modifiers_.size());
++  drmModeFreePropertyBlob(blob);
++}
++
++bool DrmPlane::IsFormatAndModifierSupported(uint32_t format,
++                                            uint64_t modifier) const {
++  // 没有 IN_FORMATS 时退回旧行为：只比较 fourcc。
++  if (!has_in_formats_) {
++    return IsFormatSupported(format);
++  }
++  return std::any_of(format_modifiers_.begin(), format_modifiers_.end(),
++                     [format, modifier](const auto &pair) {
++                       return pair.first == format && pair.second == modifier;
++                     });
++}
++
+ bool DrmPlane::IsValidForLayer(const LayerData *layer) {
+   if (layer == nullptr || !layer->bi) {
+     ALOGE("%s: Invalid parameters", __func__);
+@@ -335,12 +406,40 @@ bool DrmPlane::IsValidForLayer(const LayerData *layer) {
+   }
+ 
+   auto format = layer->bi->format;
+-  if (!IsFormatSupported(format)) {
+-    ALOGV("Plane %d does not supports %c%c%c%c format", GetId(), format,
+-          format >> 8, format >> 16, format >> 24);
++  uint64_t modifier = layer->bi->modifiers[0];
++  if (modifier == DRM_FORMAT_MOD_INVALID) {
++    modifier = DRM_FORMAT_MOD_LINEAR;
++  }
++  if (!IsFormatAndModifierSupported(format, modifier)) {
++    ALOGV("Plane %d does not support %c%c%c%c modifier 0x%" PRIx64, GetId(),
++          format, format >> 8, format >> 16, format >> 24, modifier);
+     return false;
+   }
+ 
++  // RK3566/RK3568：只有 overlay（Cluster）能扫描 AFBC。即使 IN_FORMATS 解析
++  // 异常导致主平面“看起来支持”，也必须拒绝，否则 AFBC 层被分给主平面后
++  // 会整层丢失（实测视频被分到 Esmart0 后黑屏）。
++  if (IsAfbcModifier(modifier) && GetType() != DRM_PLANE_TYPE_OVERLAY) {
++    ALOGV("Plane %d is not an overlay, rejecting AFBC layer", GetId());
++    return false;
++  }
++
++  // RK3566/RK3568 的 AFBC 源矩形必须 4 像素对齐。不满足时让该层走 GPU
++  // 合成，而不是依赖驱动在 atomic_update 里静默裁剪出缺列画面。
++  if (IsAfbcModifier(modifier)) {
++    int src_width = static_cast<int>(layer->bi->width);
++    if (layer->pi.source_crop.f_rect.has_value()) {
++      src_width = static_cast<int>(
++          std::lround(layer->pi.source_crop.f_rect->Width()));
++    }
++    if (src_width <= 0 || (src_width % 4) != 0) {
++      ALOGV("Plane %d rejects AFBC layer with source width %d (must be 4px "
++            "aligned)",
++            GetId(), src_width);
++      return false;
++    }
++  }
++
+   return true;
+ }
+ 
+diff --git a/drm/DrmPlane.h b/drm/DrmPlane.h
+index 083d113..c0077d3 100644
+--- a/drm/DrmPlane.h
++++ b/drm/DrmPlane.h
+@@ -19,6 +19,7 @@
+ #include <xf86drmMode.h>
+ 
+ #include <cstdint>
++#include <utility>
+ #include <vector>
+ 
+ #include "compositor/LayerData.h"
+@@ -72,6 +73,7 @@ class DrmPlane : public PipelineBindable<DrmPlane> {
+   }
+ 
+   bool IsFormatSupported(uint32_t format) const;
++  bool IsFormatAndModifierSupported(uint32_t format, uint64_t modifier) const;
+   bool HasNonRgbFormat() const;
+ 
+   auto AtomicSetState(drmModeAtomicReq &pset, LayerData &layer, uint32_t zpos,
+@@ -109,12 +111,16 @@ class DrmPlane : public PipelineBindable<DrmPlane> {
+   enum class Presence { kOptional, kMandatory };
+ 
+   auto Init() -> int;
++  static bool IsAfbcModifier(uint64_t modifier);
++  void ParseInFormats();
+   auto GetPlaneProperty(const char *prop_name, DrmProperty &property,
+                         Presence presence = Presence::kMandatory) -> bool;
+ 
+   uint32_t type_{};
+ 
+   std::vector<uint32_t> formats_;
++  bool has_in_formats_{false};
++  std::vector<std::pair<uint32_t, uint64_t>> format_modifiers_;
+ 
+   DrmProperty crtc_property_;
+   DrmProperty fb_property_;

@@ -1,0 +1,308 @@
+From: 6xyun <6xyun@localhost>
+Subject: [PATCH] media: rkvdec: VDPU346 增加 AFBC（YU08/YU10）输出
+
+对应变更：`openspec/changes/orangepi-3b-afbc-bringup`（tasks 7.1 / 7.2）。
+
+RK3566/68 的解码器是 VDPU346，MPP 能力表为 `cap_fbc = AFBC_V2`。主线
+rkvdec 的 VDPU381/346 代码只输出 NV12/NV15，本补丁把 AFBC 输出补上：
+
+- CAPTURE 新增 `YU08`（DRM_FORMAT_YUV420_8BIT）与 `YU10`
+  （DRM_FORMAT_YUV420_10BIT）；枚举顺序仍是 NV12/NV15 在前，AFBC 只在
+  用户态显式选择时启用；
+- 布局与 MPP 的 `vdpu_afbc_align_calc()` / `get_afbc_min_size()` 一致：
+  - header stride = `ALIGN(width, 64)`；
+  - payload 偏移 = `ALIGN(hdr_stride * (ALIGN(height,16) + extra) / 16, 4K)`，
+    H.264 `extra = 16`、HEVC `extra = 64`；
+  - body = 每 16x16 超级块 `ALIGN(bpp*256/8, 128)` 字节，8bit `bpp=12`、
+    10bit `bpp=15`；
+  - colmv 仍附加在 body 之后，`colmv_offset = payload + body`；
+- 寄存器：AFBC 时置 `reg012.fbc_e=1`，`reg018/reg019 = hdr_stride/16`，
+  `reg020` 复用为 `payload_st_offset`（与 MPP 的 union 一致），线性路径不变。
+
+已知边界：
+
+- AFBC 帧的可见图像从第 4 行开始（MPP 的 `offset_y = 4`），消费端（VOP2 /
+  GPU）必须按 4 行补偿；本补丁只负责解码输出，显示侧在 C2/HWC 接线时处理；
+- 用户态（cros-codecs / Codec2、gralloc、探针）尚未接入，当前默认路径
+  仍是 NV12/NV15，本补丁对既有播放无行为变化。
+
+验证：
+- 内核编译通过（`m bootimage`）；
+- 后续由 cros-codecs/探针显式请求 YU08/YU10 后，检查 `summary` 中
+  `[AFBC]` 与画面（tasks 7.6/7.7）。
+
+---
+
+diff --git a/drivers/media/platform/rockchip/rkvdec/rkvdec-vdpu381-h264.c b/drivers/media/platform/rockchip/rkvdec/rkvdec-vdpu381-h264.c
+index 04aab620a406..5512c00b96e9 100644
+--- a/drivers/media/platform/rockchip/rkvdec/rkvdec-vdpu381-h264.c
++++ b/drivers/media/platform/rockchip/rkvdec/rkvdec-vdpu381-h264.c
+@@ -260,9 +260,23 @@ static void config_registers(struct rkvdec_ctx *ctx,
+ 	ver_virstride = dst_fmt->height;
+ 	y_virstride = hor_virstride * ver_virstride;
+ 
+-	regs->common.reg018_y_hor_stride.y_hor_virstride = hor_virstride / 16;
+-	regs->common.reg019_uv_hor_stride.uv_hor_virstride = hor_virstride / 16;
+-	regs->common.reg020_y_stride.y_virstride = y_virstride / 16;
++	if (rkvdec_fourcc_is_afbc(dst_fmt->pixelformat)) {
++		struct rkvdec_afbc_layout layout;
++		u32 extra = rkvdec_afbc_extra_lines(ctx->coded_fmt_desc->fourcc);
++
++		rkvdec_afbc_calc_layout(dst_fmt->pixelformat, dst_fmt->width,
++					dst_fmt->height, extra, &layout);
++
++		regs->common.reg012_secondary_en.fbc_e = 1;
++		regs->common.reg018_y_hor_stride.y_hor_virstride = layout.hdr_stride / 16;
++		regs->common.reg019_uv_hor_stride.uv_hor_virstride = layout.hdr_stride / 16;
++		regs->common.reg020_fbc_payload_off.payload_st_offset =
++			layout.payload_offset >> 4;
++	} else {
++		regs->common.reg018_y_hor_stride.y_hor_virstride = hor_virstride / 16;
++		regs->common.reg019_uv_hor_stride.uv_hor_virstride = hor_virstride / 16;
++		regs->common.reg020_y_stride.y_virstride = y_virstride / 16;
++	}
+ 
+ 	/* Activate block gating */
+ 	regs->common.reg026_block_gating_en.inter_auto_gating_e = 1;
+diff --git a/drivers/media/platform/rockchip/rkvdec/rkvdec-vdpu381-hevc.c b/drivers/media/platform/rockchip/rkvdec/rkvdec-vdpu381-hevc.c
+index aed052bec813..1381bb9bdb81 100644
+--- a/drivers/media/platform/rockchip/rkvdec/rkvdec-vdpu381-hevc.c
++++ b/drivers/media/platform/rockchip/rkvdec/rkvdec-vdpu381-hevc.c
+@@ -427,9 +427,23 @@ static void config_registers(struct rkvdec_ctx *ctx,
+ 	ver_virstride = dst_fmt->height;
+ 	y_virstride = hor_virstride * ver_virstride;
+ 
+-	regs->common.reg018_y_hor_stride.y_hor_virstride = hor_virstride / 16;
+-	regs->common.reg019_uv_hor_stride.uv_hor_virstride = hor_virstride / 16;
+-	regs->common.reg020_y_stride.y_virstride = y_virstride / 16;
++	if (rkvdec_fourcc_is_afbc(dst_fmt->pixelformat)) {
++		struct rkvdec_afbc_layout layout;
++		u32 extra = rkvdec_afbc_extra_lines(ctx->coded_fmt_desc->fourcc);
++
++		rkvdec_afbc_calc_layout(dst_fmt->pixelformat, dst_fmt->width,
++					dst_fmt->height, extra, &layout);
++
++		regs->common.reg012_secondary_en.fbc_e = 1;
++		regs->common.reg018_y_hor_stride.y_hor_virstride = layout.hdr_stride / 16;
++		regs->common.reg019_uv_hor_stride.uv_hor_virstride = layout.hdr_stride / 16;
++		regs->common.reg020_fbc_payload_off.payload_st_offset =
++			layout.payload_offset >> 4;
++	} else {
++		regs->common.reg018_y_hor_stride.y_hor_virstride = hor_virstride / 16;
++		regs->common.reg019_uv_hor_stride.uv_hor_virstride = hor_virstride / 16;
++		regs->common.reg020_y_stride.y_virstride = y_virstride / 16;
++	}
+ 
+ 	/* Activate block gating */
+ 	regs->common.reg026_block_gating_en.inter_auto_gating_e = 1;
+diff --git a/drivers/media/platform/rockchip/rkvdec/rkvdec-vdpu381-regs.h b/drivers/media/platform/rockchip/rkvdec/rkvdec-vdpu381-regs.h
+index b23b47217d43..25d9e2cbbad8 100644
+--- a/drivers/media/platform/rockchip/rkvdec/rkvdec-vdpu381-regs.h
++++ b/drivers/media/platform/rockchip/rkvdec/rkvdec-vdpu381-regs.h
+@@ -175,10 +175,18 @@ struct rkvdec_vdpu381_regs_common {
+ 		u32 reserved		: 16;
+ 	} reg019_uv_hor_stride;
+ 
+-	struct {
+-		u32 y_virstride		: 28;
+-		u32 reserved		: 4;
+-	} reg020_y_stride;
++	union {
++		struct {
++			u32 y_virstride		: 28;
++			u32 reserved		: 4;
++		} reg020_y_stride;
++
++		/* AFBC 输出时同一寄存器表示 payload 起始偏移（单位 16B，bit4 起） */
++		struct {
++			u32 reserved		: 4;
++			u32 payload_st_offset	: 28;
++		} reg020_fbc_payload_off;
++	};
+ 
+ 	struct {
+ 		u32 inter_error_prc_mode		: 1;
+diff --git a/drivers/media/platform/rockchip/rkvdec/rkvdec.c b/drivers/media/platform/rockchip/rkvdec/rkvdec.c
+index 9171a70bef08..c9e7f10d86c2 100644
+--- a/drivers/media/platform/rockchip/rkvdec/rkvdec.c
++++ b/drivers/media/platform/rockchip/rkvdec/rkvdec.c
+@@ -112,6 +112,29 @@ static void rkvdec_fill_decoded_pixfmt(struct rkvdec_ctx *ctx,
+ {
+ 	const struct rkvdec_variant *variant = ctx->dev->variant;
+ 
++	if (rkvdec_fourcc_is_afbc(pix_mp->pixelformat)) {
++		struct rkvdec_afbc_layout layout;
++		u32 coded_fourcc = ctx->coded_fmt_desc ? ctx->coded_fmt_desc->fourcc : 0;
++		u32 colmv = variant->ops->colmv_size(pix_mp->width, pix_mp->height);
++
++		rkvdec_afbc_calc_layout(pix_mp->pixelformat, pix_mp->width,
++					pix_mp->height,
++					rkvdec_afbc_extra_lines(coded_fourcc), &layout);
++
++		/*
++		 * colmv 仍然附加在 AFBC body 之后：硬件在 inter 预测时把
++		 * 运动矢量写到 dst_addr + colmv_offset，显示/GPU 只消费
++		 * header + body 这一段。
++		 */
++		ctx->colmv_offset = layout.payload_offset + layout.body_size;
++
++		pix_mp->num_planes = 1;
++		pix_mp->plane_fmt[0].bytesperline = layout.hdr_stride;
++		pix_mp->plane_fmt[0].sizeimage = ctx->colmv_offset + colmv;
++		pix_mp->plane_fmt[0].reserved[0] = 0;
++		return;
++	}
++
+ 	v4l2_fill_pixfmt_mp(pix_mp, pix_mp->pixelformat, pix_mp->width, pix_mp->height);
+ 
+ 	ctx->colmv_offset = pix_mp->plane_fmt[0].sizeimage;
+@@ -485,6 +508,57 @@ static const struct rkvdec_decoded_fmt_desc rkvdec_h264_decoded_fmts[] = {
+ 	},
+ };
+ 
++/*
++ * VDPU346（RK3566/68）在 NV12/NV15 之外还支持 AFBC 输出。列表顺序决定
++ * `enum_decoded_fmt(..., 0, image_fmt)` 的默认值，所以 NV12/NV15 必须在前，
++ * AFBC 只在用户态显式选择时启用。
++ */
++static const struct rkvdec_decoded_fmt_desc vdpu346_hevc_decoded_fmts[] = {
++	{
++		.fourcc = V4L2_PIX_FMT_NV12,
++		.image_fmt = RKVDEC_IMG_FMT_420_8BIT,
++	},
++	{
++		.fourcc = V4L2_PIX_FMT_NV15,
++		.image_fmt = RKVDEC_IMG_FMT_420_10BIT,
++	},
++	{
++		.fourcc = RKVDEC_PIX_FMT_YU08,
++		.image_fmt = RKVDEC_IMG_FMT_420_8BIT,
++	},
++	{
++		.fourcc = RKVDEC_PIX_FMT_YU10,
++		.image_fmt = RKVDEC_IMG_FMT_420_10BIT,
++	},
++};
++
++static const struct rkvdec_decoded_fmt_desc vdpu346_h264_decoded_fmts[] = {
++	{
++		.fourcc = V4L2_PIX_FMT_NV12,
++		.image_fmt = RKVDEC_IMG_FMT_420_8BIT,
++	},
++	{
++		.fourcc = V4L2_PIX_FMT_NV15,
++		.image_fmt = RKVDEC_IMG_FMT_420_10BIT,
++	},
++	{
++		.fourcc = V4L2_PIX_FMT_NV16,
++		.image_fmt = RKVDEC_IMG_FMT_422_8BIT,
++	},
++	{
++		.fourcc = V4L2_PIX_FMT_NV20,
++		.image_fmt = RKVDEC_IMG_FMT_422_10BIT,
++	},
++	{
++		.fourcc = RKVDEC_PIX_FMT_YU08,
++		.image_fmt = RKVDEC_IMG_FMT_420_8BIT,
++	},
++	{
++		.fourcc = RKVDEC_PIX_FMT_YU10,
++		.image_fmt = RKVDEC_IMG_FMT_420_10BIT,
++	},
++};
++
+ static const struct rkvdec_ctrl_desc rkvdec_vp9_ctrl_descs[] = {
+ 	{
+ 		.cfg.id = V4L2_CID_STATELESS_VP9_FRAME,
+@@ -592,8 +666,8 @@ static const struct rkvdec_coded_fmt_desc vdpu346_coded_fmts[] = {
+ 		},
+ 		.ctrls = &vdpu346_hevc_ctrls,
+ 		.ops = &rkvdec_vdpu381_hevc_fmt_ops,
+-		.num_decoded_fmts = ARRAY_SIZE(rkvdec_hevc_decoded_fmts),
+-		.decoded_fmts = rkvdec_hevc_decoded_fmts,
++		.num_decoded_fmts = ARRAY_SIZE(vdpu346_hevc_decoded_fmts),
++		.decoded_fmts = vdpu346_hevc_decoded_fmts,
+ 		.subsystem_flags = VB2_V4L2_FL_SUPPORTS_M2M_HOLD_CAPTURE_BUF,
+ 	},
+ 	{
+@@ -608,8 +682,8 @@ static const struct rkvdec_coded_fmt_desc vdpu346_coded_fmts[] = {
+ 		},
+ 		.ctrls = &rkvdec_h264_ctrls,
+ 		.ops = &rkvdec_vdpu381_h264_fmt_ops,
+-		.num_decoded_fmts = ARRAY_SIZE(rkvdec_h264_decoded_fmts),
+-		.decoded_fmts = rkvdec_h264_decoded_fmts,
++		.num_decoded_fmts = ARRAY_SIZE(vdpu346_h264_decoded_fmts),
++		.decoded_fmts = vdpu346_h264_decoded_fmts,
+ 		.subsystem_flags = VB2_V4L2_FL_SUPPORTS_M2M_HOLD_CAPTURE_BUF,
+ 	},
+ };
+diff --git a/drivers/media/platform/rockchip/rkvdec/rkvdec.h b/drivers/media/platform/rockchip/rkvdec/rkvdec.h
+index 54e6f50c0ff9..1c4e3ff61f79 100644
+--- a/drivers/media/platform/rockchip/rkvdec/rkvdec.h
++++ b/drivers/media/platform/rockchip/rkvdec/rkvdec.h
+@@ -15,6 +15,7 @@
+ #include <linux/videodev2.h>
+ #include <linux/wait.h>
+ #include <linux/clk.h>
++#include <linux/sizes.h>
+ 
+ #include <media/v4l2-ctrls.h>
+ #include <media/v4l2-device.h>
+@@ -25,6 +26,57 @@
+ 
+ #define RKVDEC_QUIRK_DISABLE_QOS	BIT(0)
+ 
++/*
++ * 解码输出的 AFBC YUV fourcc，与 DRM_FORMAT_YUV420_8BIT/10BIT 同名。
++ * VOP2 的 Cluster 平面可直接扫描，GPU 也能作为 YUV AFBC 纹理采样。
++ * 用户在 CAPTURE 队列显式选择时驱动才打开 AFBC 输出；默认仍是 NV12/NV15。
++ */
++#define RKVDEC_PIX_FMT_YU08		v4l2_fourcc('Y', 'U', '0', '8')
++#define RKVDEC_PIX_FMT_YU10		v4l2_fourcc('Y', 'U', '1', '0')
++
++/*
++ * AFBC 输出布局（与 Rockchip MPP 的 vdpu_afbc_align_calc()/get_afbc_min_size()
++ * 一致）：
++ *   header stride = ALIGN(width, 64)
++ *   payload 偏移  = ALIGN(hdr_stride * (ALIGN(height,16) + extra) / 16, 4K)
++ *   body          = 每 16x16 超级块 ALIGN(bpp*256/8, 128) 字节
++ * 其中 extra 由编码格式决定（H.264 16 行、HEVC 64 行）。
++ */
++struct rkvdec_afbc_layout {
++	u32 hdr_stride;
++	u32 payload_offset;
++	u32 body_size;
++};
++
++static inline bool rkvdec_fourcc_is_afbc(u32 fourcc)
++{
++	return fourcc == RKVDEC_PIX_FMT_YU08 || fourcc == RKVDEC_PIX_FMT_YU10;
++}
++
++static inline u32 rkvdec_afbc_extra_lines(u32 coded_fourcc)
++{
++	switch (coded_fourcc) {
++	case V4L2_PIX_FMT_HEVC:
++	case V4L2_PIX_FMT_HEVC_SLICE:
++		return 64;
++	default:
++		return 16;
++	}
++}
++
++static inline void rkvdec_afbc_calc_layout(u32 fourcc, u32 width, u32 height,
++				      u32 extra_lines, struct rkvdec_afbc_layout *layout)
++{
++	u32 w = ALIGN(width, 16);
++	u32 h = ALIGN(height, 16);
++	u32 n_blocks = w * h / 256;
++	u32 bpp = fourcc == RKVDEC_PIX_FMT_YU10 ? 15 : 12;
++
++	layout->hdr_stride = ALIGN(width, 64);
++	layout->payload_offset = ALIGN((u64)layout->hdr_stride * (h + extra_lines) / 16, SZ_4K);
++	layout->body_size = n_blocks * ALIGN(bpp * 256 / 8, 128);
++}
++
+ #define RKVDEC_1080P_PIXELS		(1920 * 1088)
+ #define RKVDEC_4K_PIXELS		(4096 * 2304)
+ #define RKVDEC_8K_PIXELS		(7680 * 4320)

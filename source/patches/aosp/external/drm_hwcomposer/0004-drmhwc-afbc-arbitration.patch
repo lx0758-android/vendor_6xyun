@@ -1,0 +1,190 @@
+From: 6xyun <6xyun@localhost>
+Subject: [PATCH] drm_hwcomposer: AFBC 层按能力与源带宽分数仲裁
+
+对应变更：`orangepi-3b-afbc-bringup`（tasks 7.7 / 10.1 / 10.2）。
+
+RK3566 只有一个能扫描 AFBC 的 Cluster overlay，且 Mesa 当前没有开
+`pan_relax_afbc_yuv_imports`，YUV AFBC 走 strict import，GPU 不能采样。
+原来的策略只处理“恰好一层 YUV AFBC”的情况，其他 AFBC 组合完全交给
+层序匹配，分辨率/带宽不参与决策。
+
+本补丁把 ValidateDisplay 的 AFBC 决策改成“能力优先 + 分数仲裁”：
+
+1. YUV AFBC（解码器/相机）必须 device；只有一层时直接选它，其他层 client；
+2. 没有 YUV AFBC 时，在所有可 device 的 RGB AFBC 层里，按源带宽分数
+   `源宽 × 源高 × bpp` 选最大的一层上 Cluster，其余 client；
+   - 用源像素数而不是目的尺寸：4K 小窗仍然读 4K 源；
+   - bpp 按格式近似（420 8bit=12、420 10bit=15、RGB565=16、RGB888=24、
+     8888/2101010=32）。
+3. 多个 YUV AFBC 是生产者约束冲突（GPU 不能采样输家），记录 warning 后
+   回退原逻辑，要求解码器/相机侧改为线性；
+4. 任何仲裁方案都要先过 `TestComposition()`，失败则记录日志并回退到原来的
+   规划流程；
+5. 日志打印选择的层、format、源尺寸、score 和原因，便于现场判断。
+
+验证：
+- 单层 YUV AFBC：行为与旧补丁一致（视频 → Cluster，其余 client）；
+- 无 YUV、多个 RGB AFBC：最大的 RGB AFBC 层进 Cluster，日志出现
+  `AFBC choose ... reason=RGB AFBC max source bandwidth`；
+- 多个 YUV AFBC：日志出现 `multiple YUV AFBC layers ...`，不强行生成错误
+  合成方案。
+
+---
+--- a/compositor/GenericCompositionPlanner.cpp
++++ b/compositor/GenericCompositionPlanner.cpp
+@@ -16,6 +16,8 @@
+ 
+ #include "GenericCompositionPlanner.h"
+ 
++#include <cinttypes>
++#include <drm_fourcc.h>
+ #include <tuple>
+ #include <vector>
+ 
+@@ -29,6 +31,63 @@
+ 
+ namespace {
+ 
++// RK3566/RK3568 只有 Cluster overlay 能扫描 AFBC。YUV AFBC 当前走
++// Mesa 的 strict import（未开 pan_relax_afbc_yuv_imports），GPU 不能采样，
++// 所以这类层必须 device；RGB AFBC 可以让给 GPU，按源带宽分数选一层上
++// Cluster。
++struct AfbcLayerInfo {
++  const HwcLayer *layer = nullptr;
++  bool yuv = false;
++  uint64_t score = 0;
++};
++
++uint32_t AfbcBppForFormat(uint32_t format) {
++  switch (format) {
++    case DRM_FORMAT_YUV420_8BIT:
++      return 12;
++    case DRM_FORMAT_YUV420_10BIT:
++      return 15;
++    case DRM_FORMAT_RGB565:
++    case DRM_FORMAT_BGR565:
++      return 16;
++    case DRM_FORMAT_RGB888:
++    case DRM_FORMAT_BGR888:
++      return 24;
++    case DRM_FORMAT_ABGR8888:
++    case DRM_FORMAT_ARGB8888:
++    case DRM_FORMAT_XBGR8888:
++    case DRM_FORMAT_XRGB8888:
++    case DRM_FORMAT_ABGR2101010:
++    case DRM_FORMAT_ARGB2101010:
++    case DRM_FORMAT_XBGR2101010:
++    case DRM_FORMAT_XRGB2101010:
++      return 32;
++    default:
++      return 32;
++  }
++}
++
++bool GetAfbcLayerInfo(const HwcLayer *layer, AfbcLayerInfo *info) {
++  const auto &ld = layer->GetLayerData();
++  if (!ld.bi) {
++    return false;
++  }
++  const uint32_t format = ld.bi->format;
++  const uint64_t modifier = ld.bi->modifiers[0];
++  if (((modifier >> 52) & 0xf) != DRM_FORMAT_MOD_ARM_TYPE_AFBC) {
++    return false;
++  }
++
++  info->layer = layer;
++  info->yuv = (format == DRM_FORMAT_YUV420_8BIT ||
++               format == DRM_FORMAT_YUV420_10BIT);
++  // 源带宽近似：源像素数 × 每像素字节数。目的尺寸不参与打分（4K 小窗
++  // 仍然要读 4K 源），避免把高带宽视频误判成低优先级。
++  info->score = static_cast<uint64_t>(ld.bi->width) * ld.bi->height *
++                AfbcBppForFormat(format);
++  return true;
++}
++
+ const HwcLayer* GetCursorLayer(const std::vector<const HwcLayer*>& layers) {
+   auto it = std::find_if(layers.begin(), layers.end(),
+                          [&](auto* layer) -> bool {
+@@ -56,6 +115,82 @@
+     return GetFlattenedComposition(layers, FlattenReason::kCtmWithOffset);
+   }
+ 
++  // AFBC 仲裁：Cluster 只有一块。
++  //   1) YUV AFBC 不能被 GPU 采样，必须 device；
++  //   2) 没有 YUV AFBC 时，在最重的 RGB AFBC 层上按源带宽分数选一个；
++  //   3) 多个 YUV AFBC 是生产者约束冲突，记录 warning 后走原逻辑。
++  const HwcLayer *afbc_yuv_layer = nullptr;
++  size_t afbc_yuv_count = 0;
++  const HwcLayer *afbc_rgb_winner = nullptr;
++  uint64_t afbc_rgb_best_score = 0;
++
++  for (auto *layer : layers) {
++    AfbcLayerInfo info;
++    if (!GetAfbcLayerInfo(layer, &info)) {
++      continue;
++    }
++    if (info.yuv) {
++      afbc_yuv_layer = layer;
++      ++afbc_yuv_count;
++      continue;
++    }
++    if (!layer->IsLayerUsableAsDevice()) {
++      continue;
++    }
++    if (info.score > afbc_rgb_best_score) {
++      afbc_rgb_best_score = info.score;
++      afbc_rgb_winner = layer;
++    }
++  }
++
++  const HwcLayer *afbc_winner = nullptr;
++  const char *afbc_reason = nullptr;
++  if (afbc_yuv_count == 1 && afbc_yuv_layer->IsLayerUsableAsDevice()) {
++    afbc_winner = afbc_yuv_layer;
++    afbc_reason = "YUV AFBC must device";
++  } else if (afbc_yuv_count > 1) {
++    ALOGW("multiple YUV AFBC layers (%zu): GPU strict import cannot sample "
++          "them; producers must fall back to linear, skip AFBC arbitration",
++          afbc_yuv_count);
++  } else if (afbc_rgb_winner != nullptr) {
++    afbc_winner = afbc_rgb_winner;
++    afbc_reason = "RGB AFBC max source bandwidth";
++  }
++
++  if (afbc_winner != nullptr) {
++    CompositionTypeMap types;
++    for (auto *layer : layers) {
++      types[layer] = layer == afbc_winner ? CompositionType::kDevice
++                                          : CompositionType::kClient;
++    }
++    const auto &ld = afbc_winner->GetLayerData();
++    const uint64_t score =
++        AfbcBppForFormat(ld.bi->format) *
++        static_cast<uint64_t>(ld.bi->width) * ld.bi->height;
++
++    // ValidateDisplay 每帧都会调用，只在选择变化时打一次 info，避免刷屏；
++    // ALOGV 在 user 构建里会被编译掉，不能作为现场判据。
++    static const HwcLayer *last_logged_winner = nullptr;
++    static uint64_t last_logged_score = 0;
++    const bool changed = afbc_winner != last_logged_winner ||
++                         score != last_logged_score;
++    ALOGI_IF(changed,
++             "AFBC choose z=%u format=%c%c%c%c src=%ux%u score=%" PRIu64
++             " reason=%s",
++             afbc_winner->GetZOrder(), ld.bi->format & 0xff,
++             (ld.bi->format >> 8) & 0xff, (ld.bi->format >> 16) & 0xff,
++             (ld.bi->format >> 24) & 0xff, ld.bi->width, ld.bi->height, score,
++             afbc_reason);
++    last_logged_winner = afbc_winner;
++    last_logged_score = score;
++    ValidatedComposition afbc_composition{.composition_types = types};
++    if (display->TestComposition(afbc_composition)) {
++      return afbc_composition;
++    }
++    ALOGE("AFBC arbitration plan rejected by TestComposition (z=%u)",
++          afbc_winner->GetZOrder());
++  }
++
+   bool use_cursor_plane = false;
+   const auto* cursor_layer = GetCursorLayer(layers);
+   const auto cursor_plane = display->GetCursorPlane();

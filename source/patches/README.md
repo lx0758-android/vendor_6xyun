@@ -59,10 +59,43 @@ repo sync -c -d --force-checkout
 
 `.hook/patches.py` 会遍历 `aosp/` 下的所有 `*.patch`，对每个仓库执行：
 
-- 已应用（`git apply --reverse --check` 通过）→ 跳过；
+- 全部已应用（每个补丁 `git apply --reverse --check` 通过）→ 跳过；
+- 全部未应用（每个补丁 `git apply --check` 通过）→ 依次应用；
 - 补丁新建的未跟踪文件残留 → 先清理，再应用；
-- 未应用（`git apply --check` 通过）→ 应用；
-- 都不通过 → 报错退出，需要人工处理冲突。
+- 混合状态，或某个补丁因后续补丁改了同一文件的上下文而两种检查都失败：
+  用临时 index 从最后一个补丁开始反向应用，判断整栈的真实应用状态。临时
+  index 只写 `GIT_INDEX_FILE`，不改工作区、不刷新文件时间；确认后只补装
+  未应用的补丁；
+- 临时 index 也无法判定 → 报错退出，需要人工处理冲突。
+
+同一批补丁尽量避免多个补丁修改同一文件的相邻区域；确实需要分开时，上面的
+临时 index 逻辑可以处理幂等判定，但 `repo sync` 后的首次顺序应用仍要求每个
+补丁按序号能独立应用。
+
+新补丁必须以**上一轮补丁应用后的状态**为蓝本生成，只包含本轮新增的修改。
+不要从干净上游另生成一份“覆盖旧补丁”的版本，否则会出现两个补丁各自包含
+同一批改动、按序重放必然冲突。
+
+### 验证：临时工作区重放 + diff
+
+验证补丁是否完整覆盖当前工作区，不要依赖单补丁的 reverse-check，直接重放：
+
+```bash
+repo_root=$(pwd)
+for repo in external/drm_hwcomposer external/minigbm \
+            external/v4l2_codec2 system/cros-codecs; do
+    patch_dir="$repo_root/vendor/6xyun/source/patches/aosp/$repo"
+    tmp=$(mktemp -d "/tmp/opencode/patch-verify-XXXXXX")
+    git -C "$repo" worktree add --detach "$tmp" HEAD >/dev/null
+    for patch in "$patch_dir"/*.patch; do
+        git -C "$tmp" apply "$patch" || echo "APPLY FAIL: $repo/$(basename "$patch")"
+    done
+    diff -ru --exclude=.git "$tmp" "$repo" && echo "MATCH: $repo"
+    git -C "$repo" worktree remove --force "$tmp"
+done
+```
+
+`diff` 无输出即表示补丁从干净上游完整复现了工作区。当前四个仓库均已通过。
 
 `kernel/` 下的补丁不参与 Android 构建，由维护者在内核仓库按各自 README 说明处理。
 

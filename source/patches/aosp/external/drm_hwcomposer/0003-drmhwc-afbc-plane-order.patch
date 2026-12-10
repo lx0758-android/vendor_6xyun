@@ -1,0 +1,173 @@
+From: 6xyun <6xyun@localhost>
+Subject: [PATCH] drm_hwcomposer: 优先给 AFBC 层分配 overlay 平面
+
+对应变更：`openspec/changes/orangepi-3b-afbc-bringup`（tasks 7.5/7.7、10.1）。
+
+RK3566 上 Cluster overlay 是唯一能扫描 AFBC 的平面，主平面只能线性。
+原来的 `LayerToPlaneJoiningPlan` 按层序匹配，遇到不支持的平面就**永久丢弃**：
+
+- 底层是视频 AFBC 时，主平面不匹配被丢掉，视频占用 Cluster；
+- 后续的线性 client target 已经无平面可用，整体 `return {}`；
+- HWC 回退成全 GPU 合成，而 Mesa/Panfrost 不能采样 YUV AFBC → 黑屏。
+
+实测现象：全屏视频单独存在时能看到画面，一旦出现 UI/client target 就被盖住
+变黑，正是这个匹配顺序导致。
+
+本补丁改成两遍匹配：
+
+1. 先给“主平面扫不了、但某个 overlay 可以”的层分配 overlay（视频 AFBC →
+   Cluster）；
+2. 剩余层按原层序分配主平面/剩余 overlay（线性 client target → primary）；
+3. 保持每层原有 z_pos（层序），cursor 逻辑不变；
+4. 分配失败时打 ALOGW（层号/format/modifier），便于区分"没平面"和
+   "缓冲 Import 失败（fb 为空）"。
+
+边界：只有两个可用平面时，最多一层 AFBC + 一层线性；多于两个 HWC 层时
+仍然会整体回退（与上游行为一致，后续由 tasks 10 的仲裁完善）。
+
+验证：
+- `m hwcomposer.drm`（或 `m vendorimage`）编译通过；
+- 播放全屏视频：`vop2/summary` 中 Cluster0 为 `YU08/YU10 [AFBC]`、
+  `src pos[0,4]`，主平面为线性 client target，画面正常；
+- 点击屏幕出现控制条时不再黑屏/闪烁。
+
+---
+
+--- a/compositor/LayerToPlaneJoiningPlan.cpp
++++ b/compositor/LayerToPlaneJoiningPlan.cpp
+@@ -16,9 +16,14 @@
+ 
+ #include "LayerToPlaneJoiningPlan.h"
+ 
++#include <algorithm>
++#include <inttypes.h>
++#include <utility>
++
+ #include "compositor/LayerData.h"
+ #include "drm/DrmDisplayPipeline.h"
+ #include "drm/DrmPlane.h"
++#include "utils/log.h"
+ 
+ namespace android::drm_hwcomposer {
+ 
+@@ -30,36 +35,101 @@
+ 
+   auto [avail_planes, cursor_plane] = pipe.GetUsablePlanes();
+ 
+-  int z_pos = 0;
+-  for (auto &dhl : composition) {
++  if (avail_planes.empty()) {
++    return {};
++  }
++
++  // RK3566/RK3568：Cluster overlay 是唯一能扫描 AFBC 的平面，而主平面只能
++  // 线性扫描。原来的实现按层序“遇到不支持的平面就丢掉”，一旦底层（视频）
++  // 需要 AFBC，会把主平面丢掉，后续层无平面可用 → 整体回退 GPU 合成。
++  //
++  // 这里改成两遍匹配：
++  //   1) 先给“主平面扫不了、但某个 overlay 可以”的层分配 overlay；
++  //   2) 剩下的层再按层序分配主平面/剩余 overlay。
++  // 对“视频 AFBC + 线性 client target”这种常见组合，视频会稳定落到
++  // Cluster，client target 走主平面。
++  std::vector<std::pair<size_t, LayerToPlaneJoining>> joined;
++  std::vector<bool> assigned(composition.size(), false);
++
++  auto &primary = avail_planes.front();
++  ALOGV("usable planes: primary=%d overlay_count=%zu", primary->Get()->GetId(),
++        avail_planes.size() - 1);
++
++  // 第一遍：主平面无法扫描的层优先占用 overlay。
++  for (size_t i = 0; i < composition.size(); ++i) {
++    LayerData &layer = composition[i];
++    if (primary->Get()->IsValidForLayer(&layer)) {
++      continue;
++    }
++    for (size_t p = 1; p < avail_planes.size(); ++p) {
++      if (!avail_planes[p] || !avail_planes[p]->Get()->IsValidForLayer(&layer)) {
++        continue;
++      }
++      ALOGV("layer %zu -> overlay plane %d (z=%d)", i,
++            avail_planes[p]->Get()->GetId(), static_cast<int>(i));
++      joined.emplace_back(
++          i, LayerToPlaneJoining{.layer = std::move(layer),
++                                 .plane = avail_planes[p],
++                                 .z_pos = static_cast<int>(i)});
++      assigned[i] = true;
++      avail_planes[p] = nullptr;
++      break;
++    }
++  }
++
++  // 第二遍：其余层按原顺序分配剩余平面（主平面优先）。
++  size_t next_plane = 0;
++  for (size_t i = 0; i < composition.size(); ++i) {
++    if (assigned[i]) {
++      continue;
++    }
++    LayerData &layer = composition[i];
+     std::shared_ptr<BindingOwner<DrmPlane>> plane;
+-    /* Skip unsupported planes */
+     do {
+-      if (avail_planes.empty()) {
++      while (next_plane < avail_planes.size() && !avail_planes[next_plane]) {
++        ++next_plane;
++      }
++      if (next_plane >= avail_planes.size()) {
++        if (layer.bi) {
++          ALOGW("No plane left for layer %zu (format=%c%c%c%c modifier=0x%" PRIx64
++                "), falling back to client composition",
++                i, layer.bi->format, layer.bi->format >> 8,
++                layer.bi->format >> 16, layer.bi->format >> 24,
++                layer.bi->modifiers[0]);
++        } else {
++          ALOGW("No plane left for layer %zu (no buffer info)", i);
++        }
+         return {};
+       }
++      plane = avail_planes[next_plane];
++      avail_planes[next_plane] = nullptr;
++      ++next_plane;
++    } while (!plane->Get()->IsValidForLayer(&layer));
++
++    ALOGV("layer %zu -> plane %d (z=%d)", i, plane->Get()->GetId(),
++          static_cast<int>(i));
++    joined.emplace_back(
++        i, LayerToPlaneJoining{.layer = std::move(layer),
++                               .plane = std::move(plane),
++                               .z_pos = static_cast<int>(i)});
++    assigned[i] = true;
++  }
+ 
+-      plane = *avail_planes.begin();
+-      avail_planes.erase(avail_planes.begin());
+-    } while (!plane->Get()->IsValidForLayer(&dhl));
+-
+-    LayerToPlaneJoining joining = {
+-        .layer = std::move(dhl),
+-        .plane = plane,
+-        .z_pos = z_pos++,
+-    };
+-
+-    plan->plan.emplace_back(std::move(joining));
++  std::sort(joined.begin(), joined.end(),
++            [](const auto &lhs, const auto &rhs) { return lhs.first < rhs.first; });
++  for (auto &entry : joined) {
++    plan->plan.emplace_back(std::move(entry.second));
+   }
+ 
+   // Add cursor plane last to ensure it gets highest z-pos.
+   if (cursor_layer.has_value()) {
+     if (cursor_plane &&
+         cursor_plane->Get()->IsValidForLayer(&cursor_layer.value())) {
+-      plan->plan.emplace_back(
+-          LayerToPlaneJoining{.layer = std::move(cursor_layer.value()),
+-                              .plane = cursor_plane,
+-                              .z_pos = z_pos++});
++      plan->plan.emplace_back(LayerToPlaneJoining{
++          .layer = std::move(cursor_layer.value()),
++          .plane = cursor_plane,
++          .z_pos = static_cast<int>(composition.size()),
++      });
+     } else {
+       // Cursor plane can't be used. The cursor layer may need to fallback to
+       // device or client composition.

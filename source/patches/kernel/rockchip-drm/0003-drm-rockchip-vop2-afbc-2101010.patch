@@ -1,0 +1,42 @@
+From: 6xyun <6xyun@localhost>
+Subject: [PATCH] drm/rockchip: vop2: support ARGB/ABGR2101010 on AFBC cluster
+
+对应变更：`openspec/changes/orangepi-3b-afbc-bringup`（tasks 2.9）。
+
+RK3566/68 的 Cluster 平面 AFBC 解码器已经支持 10-bit RGB：
+`vop2_convert_afbc_format()` 把 XRGB/ARGB/XBGR/ABGR2101010 都映射到
+`VOP2_AFBC_FMT_ARGB2101010`，`vop2_win_rb_swap()` 也处理了 ABGR2101010。
+但 `formats_cluster[]` 只列了 XRGB2101010/XBGR2101010，带 alpha 的
+ARGB/ABGR2101010 无法通过 `drm_plane` 格式校验，于是 Android 的
+`HAL_PIXEL_FORMAT_RGBA_1010102`（映射到 `DRM_FORMAT_ABGR2101010`）
+即使分配了 AFBC 也无法落到 Cluster 平面。
+
+本补丁把 ARGB2101010/ABGR2101010 补进 Cluster 格式表，与 rk3576 的
+Cluster 列表保持一致。Esmart 等主平面仍不支持 10-bit，因此这类层只在
+AFBC 下由 Cluster 输出。
+
+注意：当前 minigbm 自动 AFBC 准入只保留 8888 族——10-bit 的 Mesa 写布局与
+VOP2 解码实测"上下颠倒"（见 minigbm 0005 与 tasks 3.7）。本补丁为后续
+对齐或其它生产者预备，不影响 8888 路径；两条都验证通过后才恢复 10-bit
+自动准入。
+
+验证：
+- 编译内核并刷入 boot.img；
+- `afbc_scanout_test --cluster-only --format abgr2101010` 能提交，`summary`
+  出现 `AB30[AFBC]` 的 Cluster 平面（像素是否正常另见 tasks 3.7/3.8）。
+
+---
+
+diff --git a/drivers/gpu/drm/rockchip/rockchip_vop2_reg.c b/drivers/gpu/drm/rockchip/rockchip_vop2_reg.c
+index f3950e8476a7..588fe67d9452 100644
+--- a/drivers/gpu/drm/rockchip/rockchip_vop2_reg.c
++++ b/drivers/gpu/drm/rockchip/rockchip_vop2_reg.c
+@@ -58,6 +58,8 @@ struct vop2_alpha_config {
+ static const uint32_t formats_cluster[] = {
+ 	DRM_FORMAT_XRGB2101010,
+ 	DRM_FORMAT_XBGR2101010,
++	DRM_FORMAT_ARGB2101010,
++	DRM_FORMAT_ABGR2101010,
+ 	DRM_FORMAT_XRGB8888,
+ 	DRM_FORMAT_ARGB8888,
+ 	DRM_FORMAT_XBGR8888,

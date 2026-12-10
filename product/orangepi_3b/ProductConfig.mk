@@ -318,16 +318,36 @@ PRODUCT_PACKAGES_DEBUG += \
 PRODUCT_PACKAGES_DEBUG += \
     ccdec_vendor
 
-# NV15 零拷贝直出探针（Phase 0/1/2 验证用）。
+# NV15/AFBC 零拷贝直出探针（Phase 0/1/2 验证用）。
 # 都是 vendor 可执行文件：从 /vendor/bin 运行才能加载 vendor 变体的 libgbm；
 # 放进 PRODUCT_PACKAGES_DEBUG 后，m vendorimage 会连带重建 vendor libgbm。
+# afbc_yuv_decode_scanout_test 依赖 vendor 的 libgbm/libdrm 与 librkvdec_shim，
+# 同样必须装进镜像，避免每次 remount + push。
 PRODUCT_PACKAGES_DEBUG += \
     nv15_scanout_test \
-    nv15_decode_scanout_test
+    nv15_decode_scanout_test \
+    afbc_scanout_test \
+    afbc_yuv_decode_scanout_test \
+    afbc_encode_test \
+    afbc_transcode_test \
+    afbc_yuv_decode_scanout_test \
+    afbc_rgb_encode_test
 
 # 软件编解码器跑在 APEX 里，不提供 HAL 输入面；不切到 AIDL 图形缓冲源时，
 # 创建编码输入面会因取不到输入面而空指针崩溃（投屏/录屏必现）。
 PRODUCT_VENDOR_PROPERTIES += debug.stagefright.c2inputsurface=-1
+
+# RK3566 只有一个能扫描 AFBC 的 Cluster 平面。视频（YUV AFBC 不能被 GPU
+# 采样）和 UI（RGB AFBC）同时申请时会抢同一个平面，TestComposition 反复
+# 失败后整帧回退 client，视频失去 AFBC 直出。默认让视频独占 Cluster、UI
+# 走线性（Esmart/client target），视频 4K60 才能稳定直出。需要纯 UI 的
+# AFBC 收益时，可临时 setprop 为 0（单 UI 场景）。
+PRODUCT_VENDOR_PROPERTIES += debug.rkvdec.c2.afbc_ui_linear=1
+
+# 视频解码 AFBC 直出（零拷贝）。显式产品化，避免依赖代码默认值变化。
+PRODUCT_VENDOR_PROPERTIES += \
+    debug.rkvdec.c2.afbc=1 \
+    debug.rkvdec.c2.direct=1
 
 PRODUCT_COPY_FILES += \
     vendor/6xyun/product/orangepi_3b/etc/audio_policy_configuration.xml:$(TARGET_COPY_OUT_VENDOR)/etc/audio_policy_configuration.xml \

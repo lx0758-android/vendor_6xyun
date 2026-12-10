@@ -74,6 +74,100 @@ cc_binary {
     ],
 }
 
+// Phase C 闭环测试：rkvdec 解码 -> minigbm AFBC(YU08/YU10) -> VOP2 Cluster 扫描。
+// 只在开发时手动构建/推送，不进入产品镜像。
+cc_binary {
+    name: "afbc_yuv_decode_scanout_test",
+    vendor: true,
+    compile_multilib: "64",
+    srcs: [
+        "shim/test/afbc_yuv_decode_scanout_test.c",
+    ],
+    local_include_dirs: ["shim/include"],
+    static_libs: [
+        "librkvdec_shim",
+    ],
+    shared_libs: [
+        "libdrm",
+        "libgbm",
+        "liblog",
+    ],
+    cflags: [
+        "-Wall",
+        "-Werror",
+    ],
+}
+
+// 编码器 AFBC 输入闭环测试：rkvdec 解码 YU08 -> 同一 dma-buf -> VEPU540 编码。
+// 只在开发时手动构建/推送，不进入产品镜像。
+cc_binary {
+    name: "afbc_encode_test",
+    vendor: true,
+    compile_multilib: "64",
+    srcs: [
+        "shim/test/afbc_encode_test.c",
+    ],
+    local_include_dirs: ["shim/include"],
+    static_libs: [
+        "librkvdec_shim",
+    ],
+    shared_libs: [
+        "libdrm",
+        "libgbm",
+        "liblog",
+    ],
+    cflags: [
+        "-Wall",
+        "-Werror",
+    ],
+}
+
+// RGB AFBC 编码输入探针：minigbm 分配 ABGR8888 AFBC -> EGL 写入 ->
+// V4L2 fourcc AB08 编码，验证 kernel/rkvenc-v1/0010。
+cc_binary {
+    name: "afbc_rgb_encode_test",
+    vendor: true,
+    compile_multilib: "64",
+    srcs: [
+        "shim/test/afbc_rgb_encode_test.c",
+    ],
+    shared_libs: [
+        "libdl",
+        "libdrm",
+        "libgbm",
+        "libEGL",
+        "libGLESv2",
+        "liblog",
+    ],
+    cflags: [
+        "-Wall",
+        "-Werror",
+    ],
+}
+
+// MediaCodec 零拷贝转码探针：解码输出 surface -> 编码器，验证 v4l2_codec2
+// 的 AFBC 输入识别与首帧重协商（v4l2_codec2/0005）。
+// 系统可执行文件（依赖 libmediandk），手动 adb push 到 /data/local/tmp，
+// 不进入产品镜像。
+cc_binary {
+    name: "afbc_transcode_test",
+    vendor: true,
+    compile_multilib: "64",
+    srcs: [
+        "shim/test/afbc_transcode_test.c",
+    ],
+    shared_libs: [
+        "libandroid",
+        "libbinder_ndk",
+        "liblog",
+        "libmediandk",
+    ],
+    cflags: [
+        "-Wall",
+        "-Werror",
+    ],
+}
+
 // Codec2 解码组件（c2.rkvdec.avc.decoder / c2.rkvdec.hevc.decoder）。
 cc_library_shared {
     name: "librkvdec_c2",
