@@ -56,6 +56,28 @@ PRODUCT_MANUFACTURER := Xunlong
 PRODUCT_CHARACTERISTICS := tablet
 
 # ---------------------------------------------------------------------------
+# 默认语言 / 地区 / 时区：中文（中国）
+#
+# 语言与地区：
+#   PRODUCT_LOCALES 的第一项会被 build/soong/scripts/gen_build_prop.py 写成
+#   ro.product.locale（zh_CN -> zh-CN）。Java 运行时 AndroidRuntime::readLocale()
+#   在没有 persist.sys.locale 时按 ro.product.locale 初始化默认 Locale，
+#   因此首启即为“中文（简体，中国）”。
+#   这里只把 zh_CN 前移到继承列表首位，保留 AOSP 默认的完整语言集合，
+#   不缩减语言选择界面的可选语言。
+#
+# 时区：
+#   SystemTimeZone.initializeTimeZoneSettingsIfRequired() 启动时校验
+#   persist.sys.timezone，非法才回落 GMT。这里给出合法的 Asia/Shanghai 作为
+#   出厂默认。persist.* 属性的语义是“默认值”：/data/property 中已有的用户
+#   设置会在启动后覆盖 build.prop 里的值，不会影响用户在设置中修改时区。
+# ---------------------------------------------------------------------------
+PRODUCT_LOCALES := zh_CN $(filter-out zh_CN,$(PRODUCT_LOCALES))
+
+PRODUCT_PROPERTY_OVERRIDES += \
+    persist.sys.timezone=Asia/Shanghai
+
+# ---------------------------------------------------------------------------
 # 无线能力产品开关
 # ---------------------------------------------------------------------------
 # 板载 UWE5622 提供真实 WiFi/蓝牙。模拟射频（mac80211_hwsim + goldfish
