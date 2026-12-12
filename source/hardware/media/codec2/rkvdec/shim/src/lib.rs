@@ -16,7 +16,7 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, RawFd};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 use std::time::Instant;
 
 mod rga;
@@ -265,24 +265,136 @@ pub struct RkvdecDecoder {
 }
 
 fn make_decoder(codec: u32) -> Option<DynStatelessVideoDecoder<Frame>> {
+    init_logging();
     match codec {
-        CODEC_H264 => Some(
-            StatelessDecoder::<cros_codecs::decoder::stateless::h264::H264, _>::new_v4l2(
-                BlockingMode::NonBlocking,
-            )
-            .ok()?
-            .into_trait_object(),
-        ),
-        CODEC_HEVC => Some(
-            StatelessDecoder::<cros_codecs::decoder::stateless::h265::H265, _>::new_v4l2(
-                BlockingMode::NonBlocking,
-            )
-            .ok()?
-            .into_trait_object(),
-        ),
+        CODEC_H264 => match StatelessDecoder::<cros_codecs::decoder::stateless::h264::H264, _>::new_v4l2(
+            BlockingMode::NonBlocking,
+        ) {
+            Ok(decoder) => Some(decoder.into_trait_object()),
+            Err(e) => {
+                log::error!("rkvdec: H264 new_v4l2 failed: {e}");
+                probe_decoder_devices();
+                None
+            }
+        },
+        CODEC_HEVC => match StatelessDecoder::<cros_codecs::decoder::stateless::h265::H265, _>::new_v4l2(
+            BlockingMode::NonBlocking,
+        ) {
+            Ok(decoder) => Some(decoder.into_trait_object()),
+            Err(e) => {
+                log::error!("rkvdec: HEVC new_v4l2 failed: {e}");
+                probe_decoder_devices();
+                None
+            }
+        },
         _ => None,
     }
 }
+
+/// 初始化 Rust log 到 logcat。cros-codecs / v4l2r 的内部日志只有装了 logger
+/// 才可见，否则解码器创建失败是完全静默的（上层只能看到 NO_MEMORY）。
+fn init_logging() {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        android_logger::init_once(
+            android_logger::Config::default()
+                .with_tag("rkvdec")
+                .with_max_level(log::LevelFilter::Debug),
+        );
+    });
+}
+
+/// cros-codecs 的 `enumerate_devices()` 要求同一个 video 节点同时满足：
+/// 1. `REQBUFS(0)` on OUTPUT_MPLANE 成功；
+/// 2. `REQBUFS(0)` on CAPTURE_MPLANE 成功；
+/// 3. 能找到 bus_info/driver 匹配的 media 设备。
+/// 任何一条不满足都会被静默跳过。这里在创建失败时把每个节点的判定结果
+/// 打到 logcat，便于定位是哪一步不满足。
+fn probe_decoder_devices() {
+    use cros_codecs::v4l2r::device::queue::Queue;
+    use cros_codecs::v4l2r::device::{Device, DeviceConfig};
+
+    for n in 0..128usize {
+        let path = format!("/dev/video{n}");
+        let cfg = DeviceConfig::new().non_blocking_dqbuf();
+        let device = match Device::open(std::path::Path::new(&path), cfg) {
+            Ok(d) => Arc::new(d),
+            Err(_) => continue,
+        };
+        let caps = device.caps();
+        let out_ok = Queue::get_output_mplane_queue(device.clone()).is_ok();
+        let cap_ok = Queue::get_capture_mplane_queue(device.clone()).is_ok();
+        log::error!(
+            "probe {path}: driver={:?} card={:?} bus={:?} out_mplane={} cap_mplane={}",
+            caps.driver,
+            caps.card,
+            caps.bus_info,
+            out_ok,
+            cap_ok
+        );
+    }
+    probe_media_devices();
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MediaDeviceInfo {
+    driver: [std::os::raw::c_char; 16],
+    model: [std::os::raw::c_char; 32],
+    serial: [std::os::raw::c_char; 40],
+    bus_info: [std::os::raw::c_char; 32],
+    media_version: u32,
+    hw_revision: u32,
+    driver_version: u32,
+    reserved: [u32; 31],
+}
+
+impl Default for MediaDeviceInfo {
+    fn default() -> Self {
+        Self {
+            driver: [0; 16],
+            model: [0; 32],
+            serial: [0; 40],
+            bus_info: [0; 32],
+            media_version: 0,
+            hw_revision: 0,
+            driver_version: 0,
+            reserved: [0; 31],
+        }
+    }
+}
+
+cros_codecs::v4l2r::nix::ioctl_readwrite!(media_ioc_device_info, b'|', 0x00, MediaDeviceInfo);
+
+fn cstr(bytes: &[std::os::raw::c_char]) -> String {
+    let v: Vec<u8> = bytes
+        .iter()
+        .take_while(|&&c| c != 0)
+        .map(|&c| c as u8)
+        .collect();
+    String::from_utf8_lossy(&v).trim().to_string()
+}
+
+fn probe_media_devices() {
+    for n in 0..128usize {
+        let path = format!("/dev/media{n}");
+        let file = match File::options().read(true).write(true).open(&path) {
+            Ok(f) => f,
+            Err(_) => continue,
+        };
+        let mut info = MediaDeviceInfo::default();
+        match unsafe { media_ioc_device_info(file.as_raw_fd(), &mut info) } {
+            Ok(_) => log::error!(
+                "probe {path}: driver={:?} model={:?} bus={:?}",
+                cstr(&info.driver),
+                cstr(&info.model),
+                cstr(&info.bus_info)
+            ),
+            Err(e) => log::error!("probe {path}: MEDIA_IOC_DEVICE_INFO failed: {e}"),
+        }
+    }
+}
+
 
 /// 创建解码器。`codec`: 0 = H.264, 1 = HEVC。失败返回 NULL。
 #[no_mangle]

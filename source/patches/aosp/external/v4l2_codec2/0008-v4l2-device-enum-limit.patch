@@ -1,0 +1,26 @@
+From: 6xyun <6xyun@localhost>
+Subject: [PATCH] v4l2-codec2: enumerate more than 10 video devices
+
+`V4L2Device::getDeviceInfosForType()` 只扫描 `/dev/video0..9`。带摄像头/多媒体的
+板子上设备编号很容易超过 10（本板：rkvdec=video11、rkvenc=video12、Hantro=video13/14），
+于是编码器设备列表为空，`queryEncodingCapabilities()` 返回空 profile，
+`V4L2EncodeInterface` 报 "No supported profiles"，组件被 Codec2InfoBuilder 丢弃，
+MediaCodecList 只能选到软件编码器（表现为录像/投屏 CPU 高、帧率低）。
+
+把上限放宽到 128。该值只是探测上界，不存在的节点会被直接跳过。
+
+---
+--- a/v4l2/V4L2Device.cpp
++++ b/v4l2/V4L2Device.cpp
+@@ -2502,7 +2502,10 @@
+     }
+ 
+     DeviceInfos deviceInfos;
+-    for (int i = 0; i < 10; ++i) {
++    // 带摄像头/多媒体的板子上 /dev/videoN 很容易超过 10（本板 rkvenc 是
++    // /dev/video12），硬编码 10 会让编码器设备列表为空，组件被
++    // Codec2InfoBuilder 以 "No supported profiles" 丢弃。
++    for (int i = 0; i < 128; ++i) {
+         std::string path = base::StringPrintf("%s%d", kVideoDevicePattern, i);
+ 
+         scoped_refptr<V4L2Device> device = V4L2Device::create();

@@ -1,0 +1,20 @@
+# OrangePi-3B (RK3566) 相机 3A 服务
+#
+# rkaiq 3A 独立于 camera HAL 运行：
+#   - 通过 /dev/video10（rkisp-input-params）下发 ISP 参数；
+#   - 通过 /dev/video9（rkisp-statistics）读取 3A 统计；
+#   - 启动后自动枚举 /dev/media*，选择 sensor link 已使能的相机模块；
+#   - IQ 从 /vendor/etc/camera/rkisp2/<sensor>_<module>_<lens>.json 加载。
+#
+# 进程常驻，监听 ISP 的 STREAM_START / STREAM_STOP 事件。若启动时 media
+# 拓扑尚未就绪会退出，由 init 退避重启，直到相机模块加载完成。
+
+service vendor.rkaiq-3a-server /vendor/bin/rkaiq_3A_server --silent
+    class main
+    user root
+    group root system camera
+    stdio_to_kmsg
+    disabled
+
+on boot
+    start vendor.rkaiq-3a-server

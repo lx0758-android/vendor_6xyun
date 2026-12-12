@@ -25,6 +25,8 @@ rust_ffi_static {
     rustlibs: [
         "libcros_codecs",
         "libnix",
+        "libandroid_logger",
+        "liblog_rust",
     ],
 }
 

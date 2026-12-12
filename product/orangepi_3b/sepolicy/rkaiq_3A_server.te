@@ -1,0 +1,48 @@
+# Rockchip rkaiq 3A server 的厂商策略
+#
+# 该进程独立于 camera HAL 运行：
+#   - 通过 rkisp 的 statistics / params 视频节点（通常 /dev/video9、/dev/video10）
+#     读取统计、下发 ISP 参数；
+#   - 通过 media controller（/dev/media*）枚举拓扑并读取 sensor 的 module/lens 信息；
+#   - 从 /vendor/etc/camera/rkisp2 加载 IQ JSON。
+# 它不注册任何 HAL，也不需要 binder 权限。
+
+type rkaiq_3A_server, domain;
+type rkaiq_3A_server_exec, exec_type, vendor_file_type, file_type;
+
+init_daemon_domain(rkaiq_3A_server)
+
+# /dev 目录遍历
+allow rkaiq_3A_server device:dir r_dir_perms;
+
+# rkisp 视频节点：statistics 与 params
+allow rkaiq_3A_server video_device:chr_file rw_file_perms;
+
+# media controller 节点
+allow rkaiq_3A_server media_device:dir r_dir_perms;
+allow rkaiq_3A_server media_device:chr_file rw_file_perms;
+
+
+# IQ 配置读取（/vendor/etc 归为 vendor_configs_file）
+allow rkaiq_3A_server vendor_configs_file:dir r_dir_perms;
+allow rkaiq_3A_server vendor_configs_file:file r_file_perms;
+
+# V4L2 subdev 节点：3A 需要直接读写 sensor/DPHY/ISP subdev
+allow rkaiq_3A_server v4l_subdev_device:dir r_dir_perms;
+allow rkaiq_3A_server v4l_subdev_device:chr_file rw_file_perms;
+
+# 调试日志输出（rkaiq 会把日志写到 /dev/kmsg_debug）
+allow rkaiq_3A_server kmsg_debug_device:chr_file w_file_perms;
+
+# 实时线程优先级
+allow rkaiq_3A_server self:global_capability_class_set sys_nice;
+
+# 3A 调试工具 socket（/dev/socket/camera_tool0）
+allow rkaiq_3A_server socket_device:dir rw_dir_perms;
+allow rkaiq_3A_server socket_device:sock_file { unlink write };
+
+# /vendor 挂载点遍历（IQ/配置读取路径）
+allow rkaiq_3A_server mnt_vendor_file:dir search;
+allow rkaiq_3A_server socket_device:sock_file { create unlink write };
+allow rkaiq_3A_server property_socket:sock_file write;
+allow rkaiq_3A_server init:unix_stream_socket connectto;

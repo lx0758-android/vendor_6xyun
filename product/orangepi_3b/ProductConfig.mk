@@ -281,6 +281,19 @@ PRODUCT_PACKAGES += \
     com.android.hardware.audio \
     audio-route-setup
 
+# AIDL ALSA HAL 的 primary 声卡默认写死 card0/device0（补丁见
+# source/patches/aosp/hardware/interfaces/0001-audio-primary-alsa-card-configurable.patch）。
+# 本板 HDMI 音频先注册为 card0，板载模拟 codec 是 card1，且内建麦克风的端口
+# 地址会被 HAL 改写成 "bottom" 后回落到默认值，因此必须显式注入实际卡号，
+# 否则采集会打开 HDMI 声卡（只有 playback）并报 -ENOSYS。
+# 无 sensor 时 provider 需要隐藏 camera 0：按 subdev 名判断模组是否存在，
+# 名字通过产品配置注入（逗号分隔），避免 HAL 写死具体 sensor。
+PRODUCT_VENDOR_PROPERTIES += ro.vendor.camera.sensor_subdev_names=ov5647
+
+PRODUCT_VENDOR_PROPERTIES += \
+    ro.vendor.audio.primary.card=1 \
+    ro.vendor.audio.primary.device=0
+
 # 编解码器只注册 AIDL 服务，默认发现方式会导致编码器列表为空
 PRODUCT_VENDOR_PROPERTIES += media.c2.hal.selection=aidl
 
@@ -294,6 +307,24 @@ PRODUCT_PACKAGES += \
 # 需要 camera 组读写权限才能打开 rkvenc 的 M2M 节点。
 PRODUCT_COPY_FILES += \
     vendor/6xyun/product/orangepi_3b/etc/ueventd.rc:$(TARGET_COPY_OUT_VENDOR)/etc/ueventd.rc
+
+# Rockchip 3A server：ISP 的 AE/AWB/AGC 参数下发与统计回读。
+# 源码：vendor/6xyun/source/hardware/camera/rkaiq/hal_interface2.0/rkaiq_3A_server/
+PRODUCT_PACKAGES += \
+    rkaiq_3A_server
+# 注：camera provider 改为自研 HAL（design D12/D13）。
+#
+# 自研 AIDL camera HAL（P1：单流 NV12 预览）
+# 源码：vendor/6xyun/source/hardware/camera/hal/
+PRODUCT_PACKAGES += \
+    android.hardware.camera.provider-service.6xyun
+
+# 3A IQ 与启动脚本。
+# IQ 来源：radxa rockchip-iqfiles-rk356x 的 ov5647_rpi-camera-v1p3_default.json，
+# 按 DTS 的 module/lens 命名（LMM248 / YXC-M804A2）安装；rkaiq 按文件名匹配加载。
+PRODUCT_COPY_FILES += \
+    vendor/6xyun/product/orangepi_3b/etc/camera/rkisp2/ov5647_LMM248_YXC-M804A2.json:$(TARGET_COPY_OUT_VENDOR)/etc/camera/rkisp2/ov5647_LMM248_YXC-M804A2.json \
+    vendor/6xyun/product/orangepi_3b/init/init.orangepi_3b.camera.rc:$(TARGET_COPY_OUT_VENDOR)/etc/init/init.orangepi_3b.camera.rc
 
 # V4L2 媒体节点排障工具，只在 eng / userdebug 安装（PRODUCT_PACKAGES_DEBUG
 # 由 main.mk 按 debug tag 注入，user 版本不打包）。
@@ -384,6 +415,22 @@ PRODUCT_COPY_FILES += \
 # ---------------------------------------------------------------------------
 PRODUCT_COPY_FILES += \
     frameworks/native/data/etc/android.hardware.ethernet.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.ethernet.xml
+
+# ---------------------------------------------------------------------------
+# 相机特性声明
+#
+# PackageManager 通过 /vendor/etc/permissions 判定设备是否具备相机。
+# 本板只有一颗后置 OV5647，固定焦距、无闪光灯、无前摄，因此只声明
+# android.hardware.camera 与 android.hardware.camera.any，不声明
+# autofocus / flash / front，避免应用误判能力。
+# ---------------------------------------------------------------------------
+PRODUCT_COPY_FILES += \
+    frameworks/native/data/etc/android.hardware.camera.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.camera.xml
+
+# Camera1（API1）初始化依赖 MediaProfiles 的编码器能力推导录像尺寸；
+# 缺少该文件时 MediaProfiles 退化为 352x288，API1 相机初始化会直接失败。
+PRODUCT_COPY_FILES += \
+    vendor/6xyun/product/orangepi_3b/etc/media_profiles_V1_0.xml:$(TARGET_COPY_OUT_VENDOR)/etc/media_profiles_V1_0.xml
 
 # ---------------------------------------------------------------------------
 # 无线：UWE5622 真实空口（WiFi + 蓝牙共用一颗芯片）

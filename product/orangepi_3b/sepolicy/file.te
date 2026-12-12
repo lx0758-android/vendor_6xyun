@@ -18,3 +18,8 @@ type rfkill_device, dev_type;
 # 它查询 request API / media topology；AOSP 只给 /dev/video* 定义了
 # video_device，mediaX 默认落在 device 类型上，mediacodec 无权访问。
 type media_device, dev_type;
+
+# /dev/v4l-subdev*：V4L2 subdev 节点。rkaiq 3A server 需要直接读写
+# sensor/DPHY/ISP 的 subdev 来下发 3A 参数；默认落在通用 device 类型，
+# enforcing 下会被拒绝。
+type v4l_subdev_device, dev_type;

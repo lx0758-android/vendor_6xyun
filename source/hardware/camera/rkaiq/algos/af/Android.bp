@@ -1,0 +1,21 @@
+cc_prebuilt_library_static {
+    name: "librkaiq_af",
+    vendor: true,
+    arch: {
+        arm: { srcs: ["android/arm/librkaiq_af.a.356x"] },
+        arm64: { srcs: ["android/arm64/librkaiq_af.a.356x"] },
+    },
+    strip: { none: true },
+}
+
+
+cc_prebuilt_library_static {
+    name: "librkaiq_pdaf",
+    vendor: true,
+    arch: {
+        arm: { srcs: ["android/arm/librkaiq_pdaf.a.356x"] },
+        arm64: { srcs: ["android/arm64/librkaiq_pdaf.a.356x"] },
+    },
+    strip: { none: true },
+}
+

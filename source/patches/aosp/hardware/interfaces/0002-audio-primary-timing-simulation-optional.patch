@@ -1,0 +1,42 @@
+From: 6xyun <6xyun@localhost>
+Subject: [PATCH] audio: stop zero-filling primary stream on timing underrun
+
+`StreamPrimary::transfer` 里有一段给模拟器准备的时序模拟：累计帧数领先墙钟时
+睡眠对齐，落后时把 `mSkipNextTransfer` 置位，下一次 transfer 直接返回整块 0。
+真实硬件上 ALSA 读取按实时节拍供数，抖动落进“落后”分支时就会周期性插入一
+整块数字静音。实测 48kHz 采集每约 0.65 秒出现 70ms 全 0，录出的视频音频有
+规律破音。
+
+但不能把整段逻辑删掉：去掉睡眠节拍后，采集线程会空转抢占 CPU，实测录像帧率
+从 ~12fps 跌到 3fps。本补丁保留睡眠节拍，只把“落后补零”改成开关
+`ro.vendor.audio.primary.skip_on_behind`（默认 false），默认行为即不再产生
+周期性静音。
+
+---
+diff --git a/audio/aidl/default/primary/StreamPrimary.cpp b/audio/aidl/default/primary/StreamPrimary.cpp
+index 7c65566..78178b9 100644
+--- a/audio/aidl/default/primary/StreamPrimary.cpp
++++ b/audio/aidl/default/primary/StreamPrimary.cpp
+@@ -108,6 +108,13 @@ StreamPrimary::StreamPrimary(StreamContext* context, const Metadata& metadata)
+         if (mIsInput) memset(buffer, 0, frameCount * mFrameSizeBytes);
+         mSkipNextTransfer = false;
+     }
++    // 上游这段“时序模拟”是给模拟器准备的：累计帧数领先墙钟时睡眠对齐，
++    // 落后时把下一次 transfer 整块填 0。真实硬件上“填 0”会在抖动时周期性
++    // 插入一整块数字静音（实测 48kHz 采集每 ~0.65s 出现 70ms 全 0）；但完全
++    // 去掉睡眠又会让采集线程失去节拍、空转抢占 CPU（实测录像帧率跌到个位数）。
++    // 因此保留睡眠节拍，只把“落后补零”改为可选，默认关闭。
++    static const bool kSkipOnBehind =
++            ::android::base::GetBoolProperty("ro.vendor.audio.primary.skip_on_behind", false);
+     if (!mIsAsynchronous) {
+         const long bufferDurationUs =
+                 (*actualFrameCount) * MICROS_PER_SECOND / mContext.getSampleRate();
+@@ -121,7 +128,7 @@ StreamPrimary::StreamPrimary(StreamContext* context, const Metadata& metadata)
+             const long sleepTimeUs = std::min(totalOffsetUs, bufferDurationUs);
+             LOG(VERBOSE) << __func__ << ": sleeping for " << sleepTimeUs << " us";
+             usleep(sleepTimeUs);
+-        } else {
++        } else if (kSkipOnBehind) {
+             mSkipNextTransfer = true;
+         }
+     } else {

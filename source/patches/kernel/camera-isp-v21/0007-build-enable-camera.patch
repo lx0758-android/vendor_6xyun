@@ -1,0 +1,148 @@
+diff --git a/BUILD.bazel b/BUILD.bazel
+index 1dc55bcabdcc..1dfae41cef61 100644
+--- a/BUILD.bazel
++++ b/BUILD.bazel
+@@ -1180,6 +1180,11 @@ _ORANGEPI3B_MODULE_OUTS = [
+     "drivers/input/touchscreen/raspits_ft5426.ko",
+     "drivers/leds/leds-gpio.ko",
+     "drivers/media/platform/rockchip/rga/rockchip-rga.ko",
++    "drivers/media/platform/rockchip/isp/video_rkisp.ko",
++    "drivers/media/i2c/ov5647.ko",
++    "drivers/media/common/videobuf2/videobuf2-cma-sg.ko",
++    "drivers/phy/rockchip/phy-rockchip-csi2-dphy.ko",
++    "drivers/phy/rockchip/phy-rockchip-csi2-dphy-hw.ko",
+     "drivers/media/platform/rockchip/rkvdec/rockchip-vdec.ko",
+     "drivers/media/platform/rockchip/rkvenc/rockchip-rkvenc.ko",
+     "drivers/media/v4l2-core/v4l2-h264.ko",
+diff --git a/arch/arm64/configs/orangepi3b_pre_defconfig.fragment b/arch/arm64/configs/orangepi3b_pre_defconfig.fragment
+index 85899111094f..b567b3c25e2d 100644
+--- a/arch/arm64/configs/orangepi3b_pre_defconfig.fragment
++++ b/arch/arm64/configs/orangepi3b_pre_defconfig.fragment
+@@ -199,6 +199,15 @@ CONFIG_VIDEO_ROCKCHIP_RKVENC=m
+ # (v4l2-h264.ko, v4l2-vp9.ko) loaded before the decoder.
+ CONFIG_VIDEO_ROCKCHIP_VDEC=m
+ 
++# Camera: OV5647 on CAM1 through the vendor ISP v2.1 (isp21).
++# The ISP core is video_rkisp.ko; it selects VIDEOBUF2_CMA_SG, which is a
++# tristate helper and therefore also becomes a module.  PHY and sensor are
++# separate modules.
++CONFIG_VIDEO_ROCKCHIP_ISP=m
++CONFIG_VIDEO_ROCKCHIP_ISP_VERSION_V21=y
++CONFIG_PHY_ROCKCHIP_CSI2_DPHY=m
++CONFIG_VIDEO_OV5647=m
++
+ # Reboot / Power off
+ # The RK809 PMIC provides the system power-off handler (rk8xx-core.c:
+ # rk808_power_off) via the "system-power-controller" property, and the
+diff --git a/gki/aarch64/symbols/6xyun b/gki/aarch64/symbols/6xyun
+index c0a1e06a3bda..96f01ef628a4 100644
+--- a/gki/aarch64/symbols/6xyun
++++ b/gki/aarch64/symbols/6xyun
+@@ -1872,3 +1872,107 @@
+   cma_release
+   dma_contiguous_default_area
+   vmf_insert_pfn
++
++# required by video_rkisp.ko and phy-rockchip-csi2-dphy.ko
++# 6.18 已导出这些符号，但不在板级 KMI 白名单里，模块链接时会被隐藏。
++  fwnode_get_parent
++  fwnode_graph_get_remote_port_parent
++  v4l2_querymenu
++  video_device_pipeline_start
++
++# required by camera stack (video_rkisp.ko, ov5647.ko, csi2-dphy, cma-sg)
++  __v4l2_async_nf_add_fwnode
++  __v4l2_async_nf_add_fwnode_remote
++  __v4l2_async_register_subdev
++  __v4l2_ctrl_handler_setup
++  __v4l2_ctrl_modify_range
++  __v4l2_device_register_subdev
++  __v4l2_device_register_subdev_nodes
++  __v4l2_find_nearest_size_conditional
++  __v4l2_subdev_state_get_crop
++  __v4l2_subdev_state_get_format
++  bus_find_device
++  device_match_fwnode
++  device_remove_file
++  devm_gpiod_get
++  dma_buf_attach
++  dma_buf_detach
++  dma_buf_fd
++  dma_buf_map_attachment_unlocked
++  dma_buf_unmap_attachment_unlocked
++  frame_vector_to_pages
++  fwnode_graph_get_next_endpoint
++  fwnode_graph_get_remote_endpoint
++  i2c_bus_type
++  i2c_transfer_buffer_flags
++  iommu_set_fault_handler
++  media_create_pad_link
++  media_entity_pads_init
++  media_graph_walk_cleanup
++  media_graph_walk_init
++  media_graph_walk_next
++  media_graph_walk_start
++  media_pad_remote_pad_first
++  memcpy_fromio
++  of_address_to_resource
++  of_property_read_u64
++  of_reserved_mem_device_init_by_idx
++  param_array_ops
++  param_ops_string
++  param_ops_ullong
++  set_page_dirty_lock
++  spi_bus_type
++  split_page
++  tasklet_init
++  v4l2_async_nf_cleanup
++  v4l2_async_nf_init
++  v4l2_async_nf_register
++  v4l2_async_nf_unregister
++  v4l2_async_subdev_nf_init
++  v4l2_async_unregister_subdev
++  v4l2_ctrl_g_ctrl
++  v4l2_ctrl_g_ctrl_int64
++  v4l2_ctrl_new_std_menu_items
++  v4l2_ctrl_poll
++  v4l2_ctrl_subdev_subscribe_event
++  v4l2_device_unregister_subdev
++  v4l2_event_queue
++  v4l2_event_subdev_unsubscribe
++  v4l2_event_subscribe
++  v4l2_fh_open
++  v4l2_fwnode_endpoint_parse
++  v4l2_i2c_subdev_init
++  v4l2_pipeline_link_notify
++  v4l2_pipeline_pm_get
++  v4l2_pipeline_pm_put
++  v4l2_subdev_call_wrappers
++  v4l2_subdev_init
++  v4l2_subdev_link_validate
++  v4l2_type_names
++  vb2_common_vm_ops
++  vb2_create_framevec
++  vb2_destroy_framevec
++  vb2_fop_mmap
++  vb2_fop_poll
++  vb2_fop_release
++  vb2_ioctl_create_bufs
++  vb2_ioctl_dqbuf
++  vb2_ioctl_expbuf
++  vb2_ioctl_prepare_buf
++  vb2_ioctl_qbuf
++  vb2_ioctl_querybuf
++  vb2_ioctl_reqbufs
++  vb2_ioctl_streamoff
++  vb2_ioctl_streamon
++  vb2_ops_wait_finish
++  vb2_ops_wait_prepare
++  vb2_queue_release
++  vb2_vmalloc_memops
++  video_device_pipeline_stop
++  vm_map_ram
++  vm_unmap_ram
++
++# required by ov5647.ko (6.1 vendor driver)
++  of_graph_get_next_endpoint
++  v4l2_async_register_subdev_sensor
++  v4l2_ctrl_new_int_menu

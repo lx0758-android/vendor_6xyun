@@ -26,14 +26,16 @@
 -->
 <MediaCodecs>
     <Encoders>
-        <MediaCodec name="c2.v4l2.avc.encoder" type="video/avc">
+        <!-- rank=1：MediaCodecList 按 rank 升序稳定排序，软件编码器默认
+             0x200；不写 rank 时硬件组件与软件同分，会被软编抢在前面。 -->
+        <MediaCodec name="c2.v4l2.avc.encoder" type="video/avc" rank="1">
             <Limit name="size" min="32x32" max="4096x2304" />
             <Limit name="alignment" value="2x2" />
             <Limit name="block-size" value="16x16" />
             <Limit name="blocks-per-second" min="1" max="884736" />
             <Limit name="bitrate" range="1-40000000" />
         </MediaCodec>
-        <MediaCodec name="c2.v4l2.hevc.encoder" type="video/hevc">
+        <MediaCodec name="c2.v4l2.hevc.encoder" type="video/hevc" rank="1">
             <Limit name="size" min="64x96" max="4096x2304" />
             <Limit name="alignment" value="2x2" />
             <Limit name="block-size" value="64x64" />

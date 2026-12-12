@@ -60,3 +60,12 @@
 
 # V4L2 media controller 节点（rkvdec 解码需要，见 file.te 的 media_device）
 /dev/media[0-9]* u:object_r:media_device:s0
+
+# V4L2 subdev 节点（rkaiq 3A 需要直接读写 sensor/DPHY/ISP subdev）
+/dev/v4l-subdev[0-9]* u:object_r:v4l_subdev_device:s0
+
+# Rockchip rkaiq 3A server
+/(vendor|system/vendor)/bin/rkaiq_3A_server u:object_r:rkaiq_3A_server_exec:s0
+
+# 6xyun 自研 camera HAL：沿用 AOSP 的 hal_camera_default 域与执行类型
+/(vendor|system/vendor)/bin/hw/android\.hardware\.camera\.provider-service\.6xyun u:object_r:hal_camera_default_exec:s0

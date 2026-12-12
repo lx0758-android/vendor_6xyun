@@ -1,0 +1,55 @@
+// 6xyun 自研 AIDL camera HAL
+//
+// P1：AIDL provider/device/session V2 + rkisp(/dev/video1) 单流 NV12 预览。
+// 3A 由独立的 rkaiq_3A_server 提供，本进程不链接 librkaiq。
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_binary {
+    name: "android.hardware.camera.provider-service.6xyun",
+    vendor: true,
+    relative_install_path: "hw",
+    init_rc: ["android.hardware.camera.provider-service.6xyun.rc"],
+    vintf_fragments: ["android.hardware.camera.provider.6xyun.xml"],
+    srcs: [
+        "main.cpp",
+        "provider/CameraProvider.cpp",
+        "device/CameraDevice.cpp",
+        "device/CameraDeviceSession.cpp",
+        "device/StreamBufferCache.cpp",
+        "hw/JpegEncoder.cpp",
+        "hw/RkispCapture.cpp",
+        "hw/RkispCamera.cpp",
+        "hw/RgaConverter.cpp",
+        "metadata/MetadataUtils.cpp",
+    ],
+    shared_libs: [
+        "libbase",
+        "libbinder_ndk",
+        "libcamera_metadata",
+        "libcutils",
+        "liblog",
+        "libsync",
+        "libui",
+        "libutils",
+    ],
+    static_libs: [
+        "android.hardware.camera.common-V1-ndk",
+        "android.hardware.camera.device-V2-ndk",
+        "android.hardware.camera.metadata-V2-ndk",
+        "android.hardware.camera.provider-V2-ndk",
+        "android.hardware.common-V2-ndk",
+        "android.hardware.common.fmq-V1-ndk",
+        "android.hardware.graphics.common-V7-ndk",
+    ],
+    header_libs: [
+        "libcutils_headers",
+    ],
+    cflags: [
+        "-Wall",
+        "-Werror",
+        "-Wextra",
+        "-Wno-unused-parameter",
+    ],
+}

@@ -1,0 +1,63 @@
+diff --git a/BUILD.bazel b/BUILD.bazel
+--- a/BUILD.bazel
++++ b/BUILD.bazel
+@@ -1180,6 +1180,8 @@
+     "drivers/input/touchscreen/raspits_ft5426.ko",
+     "drivers/leds/leds-gpio.ko",
+     "drivers/media/platform/rockchip/rga/rockchip-rga.ko",
++    "drivers/media/platform/verisilicon/hantro-vpu.ko",
++    "drivers/media/v4l2-core/v4l2-jpeg.ko",
+     "drivers/media/platform/rockchip/isp/video_rkisp.ko",
+     "drivers/media/i2c/ov5647.ko",
+     "drivers/media/common/videobuf2/videobuf2-cma-sg.ko",
+diff --git a/arch/arm64/configs/orangepi3b_pre_defconfig.fragment b/arch/arm64/configs/orangepi3b_pre_defconfig.fragment
+--- a/arch/arm64/configs/orangepi3b_pre_defconfig.fragment
++++ b/arch/arm64/configs/orangepi3b_pre_defconfig.fragment
+@@ -189,6 +189,8 @@
+ 
+ # Video
+ CONFIG_VIDEO_ROCKCHIP_RGA=m
++CONFIG_VIDEO_HANTRO=m
++CONFIG_VIDEO_HANTRO_ROCKCHIP=y
+ # RKVENC (VEPU540) H.264 encoder.  The module is named rockchip-rkvenc.ko
+ # (composite object), see drivers/media/platform/rockchip/rkvenc/Makefile.
+ CONFIG_VIDEO_ROCKCHIP_RKVENC=m
+diff --git a/gki/aarch64/symbols/6xyun b/gki/aarch64/symbols/6xyun
+--- a/gki/aarch64/symbols/6xyun
++++ b/gki/aarch64/symbols/6xyun
+@@ -1,5 +1,6 @@
+ [abi_symbol_list]
+ # commonly used symbols
++  __bitmap_weight
+   alloc_pages_exact_noprof
+   alloc_workqueue_noprof
+   alt_cb_patch_nops
+@@ -204,6 +205,11 @@
+   mdiobus_alloc_size
+   mdiobus_free
+   mdiobus_unregister
++  media_create_intf_link
++  media_device_unregister_entity
++  media_devnode_create
++  media_devnode_remove
++  media_entity_remove_links
+   mem_alloc_profiling_key
+   memcpy
+   memset
+@@ -422,6 +428,8 @@
+   usleep_range_state
+   utf8_data_table
+   __vma_start_write
++  v4l2_event_queue_fh
++  v4l2_m2m_update_start_streaming_state
+   vm_get_page_prot
+   wait_for_completion
+   wait_for_completion_timeout
+@@ -955,6 +963,7 @@
+   v4l2_m2m_ioctl_prepare_buf
+   v4l2_m2m_ioctl_qbuf
+   v4l2_m2m_ioctl_querybuf
++  v4l2_m2m_ioctl_remove_bufs
+   v4l2_m2m_ioctl_reqbufs
+   v4l2_m2m_ioctl_streamoff
+   v4l2_m2m_ioctl_streamon

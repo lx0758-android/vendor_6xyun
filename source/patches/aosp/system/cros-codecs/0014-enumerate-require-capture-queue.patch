@@ -1,0 +1,36 @@
+From: 6xyun <6xyun@localhost>
+Subject: [PATCH] cros-codecs: require both M2M queues when enumerating decoders
+
+`enumerate_devices()` 只验证了 `REQBUFS(0)` 能否在 OUTPUT_MPLANE 上成功，就
+按 media 设备匹配返回候选节点。带相机的板子上，rkisp 的 raw 读取节点
+（例如 `/dev/video7`，`rkisp_rawrd0_m`）只有输出队列，且 bus_info 与
+`/dev/media0` 匹配，于是枚举会先把它当作解码器返回；随后
+`DeviceHandle::new()` 创建 CAPTURE_MPLANE 队列时失败，整个解码器创建返回
+`DriverInitialization`，上层看到的是 `rkvdec_create failed` / `NO_MEMORY`。
+
+在枚举阶段同时验证 CAPTURE_MPLANE 队列，只有两个队列都存在的节点才是候选
+解码器。该检查是通用的，不绑定具体驱动或板子。
+
+实测：修复前选中 `/dev/video7`（rkisp_rawrd0_m）导致所有本地视频黑屏；
+修复后选中 `/dev/video11`（rkvdec）+ `/dev/media1`。
+
+---
+diff --git a/src/device/v4l2/utils.rs b/src/device/v4l2/utils.rs
+index d4232c1..d4dc26a 100644
+--- a/src/device/v4l2/utils.rs
++++ b/src/device/v4l2/utils.rs
+@@ -32,6 +32,14 @@ pub fn enumerate_devices() -> Option<(PathBuf, PathBuf)> {
+             continue;
+         }
+ 
++        // 解码器需要 OUTPUT_MPLANE 和 CAPTURE_MPLANE 两个队列。有些 M2M 设备
++        // 只有输出队列（例如 rkisp 的 rawrd 节点），如果只检查输出队列，枚举
++        // 会先选中它们，随后 DeviceHandle::new 建 capture 队列时失败，表现为
++        // “解码器创建失败”。这里提前把只有一半队列的节点排除掉。
++        if Queue::get_capture_mplane_queue(device.clone()).is_err() {
++            continue;
++        }
++
+         let caps = device.caps();
+         if let Some(media_device_path) = find_media_device(caps) {
+             log::info!(

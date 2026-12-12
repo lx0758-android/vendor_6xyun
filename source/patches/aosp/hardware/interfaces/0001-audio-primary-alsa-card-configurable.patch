@@ -1,0 +1,121 @@
+From: 6xyun <6xyun@localhost>
+Subject: [PATCH] audio: make primary ALSA card/device configurable
+
+AOSP 的 AIDL ALSA HAL 假设 “primary” 声卡一定是 card0/device0：
+
+- `PrimaryMixer` 用 `kAlsaCard = 0` 打开混音器；
+- `StreamPrimary::getCardAndDeviceId()` 解析不出 `CARD_x_DEV_y` 时回落到
+  同一组常量。
+
+而内建麦克风在 `XsdcConversion.cpp` 里会被强制改写地址为 `"bottom"`，
+因此 XML 中配置的 `CARD_1_DEV_0` 在采集路径上根本到不了 HAL，最终把采集
+打开到 card0。若板载 codec 不是 card0（例如 HDMI 音频先注册，模拟 codec
+变成 card1），采集会报：
+
+    proxy_open(card:0 device:0 PCM_IN)
+    pcm_is_ready() failed: cannot open device (0) for card (0)
+    openProxyForAttachedDevice: failed to open device, address=<0,0>
+
+本补丁把 primary 卡号/设备号改为可由 vendor 属性注入：
+
+- `ro.vendor.audio.primary.card`（默认 0）
+- `ro.vendor.audio.primary.device`（默认 0）
+
+默认值与上游一致，不影响其他产品；需要的板子在产品配置里注入实际 card
+即可，无需再改 AOSP。
+
+---
+diff --git a/audio/aidl/default/include/core-impl/StreamPrimary.h b/audio/aidl/default/include/core-impl/StreamPrimary.h
+index 87dcc3b..da5da4b 100644
+--- a/audio/aidl/default/include/core-impl/StreamPrimary.h
++++ b/audio/aidl/default/include/core-impl/StreamPrimary.h
+@@ -58,8 +58,12 @@ class StreamPrimary : public StreamAlsaMonoPipe {
+   private:
+     using AlsaDeviceId = std::pair<int, int>;
+ 
+-    static constexpr StreamPrimary::AlsaDeviceId kDefaultCardAndDeviceId{
+-            primary::PrimaryMixer::kAlsaCard, primary::PrimaryMixer::kAlsaDevice};
++    // 上游固定使用 card0/device0；模拟 codec 不在 card0 时（例如 HDMI 音频先
++    // 注册）采集会开到错误的声卡上。改为读取 vendor 属性，默认仍是 0/0。
++    static AlsaDeviceId defaultCardAndDeviceId() {
++        return {primary::PrimaryMixer::getAlsaCard(), primary::PrimaryMixer::getAlsaDevice()};
++    }
++
+     static constexpr StreamPrimary::AlsaDeviceId kStubDeviceId{
+             primary::PrimaryMixer::kInvalidAlsaCard, primary::PrimaryMixer::kInvalidAlsaDevice};
+ 
+diff --git a/audio/aidl/default/primary/PrimaryMixer.cpp b/audio/aidl/default/primary/PrimaryMixer.cpp
+index 577d010..e2ad2d9 100644
+--- a/audio/aidl/default/primary/PrimaryMixer.cpp
++++ b/audio/aidl/default/primary/PrimaryMixer.cpp
+@@ -16,10 +16,22 @@
+ 
+ #define LOG_TAG "AHAL_PrimaryMixer"
+ 
++#include <android-base/properties.h>
++
+ #include "PrimaryMixer.h"
+ 
+ namespace aidl::android::hardware::audio::core::primary {
+ 
++// static
++int PrimaryMixer::getAlsaCard() {
++    return ::android::base::GetIntProperty("ro.vendor.audio.primary.card", kAlsaCard);
++}
++
++// static
++int PrimaryMixer::getAlsaDevice() {
++    return ::android::base::GetIntProperty("ro.vendor.audio.primary.device", kAlsaDevice);
++}
++
+ // static
+ PrimaryMixer& PrimaryMixer::getInstance() {
+     static PrimaryMixer gInstance;
+diff --git a/audio/aidl/default/primary/PrimaryMixer.h b/audio/aidl/default/primary/PrimaryMixer.h
+index 760d42f..d1ffd42 100644
+--- a/audio/aidl/default/primary/PrimaryMixer.h
++++ b/audio/aidl/default/primary/PrimaryMixer.h
+@@ -24,13 +24,20 @@ class PrimaryMixer : public alsa::Mixer {
+   public:
+     static constexpr int kInvalidAlsaCard = -1;
+     static constexpr int kInvalidAlsaDevice = -1;
++    // 上游默认 ALSA primary 卡是 card0/device0。板载 codec 不一定枚举成 card0
++    // （例如 HDMI 音频先注册时模拟 codec 会变成 card1），因此改为可通过 vendor
++    // 属性注入，默认值保持上游行为。
+     static constexpr int kAlsaCard = 0;
+     static constexpr int kAlsaDevice = 0;
+ 
++    // 读取 ro.vendor.audio.primary.card / ro.vendor.audio.primary.device。
++    static int getAlsaCard();
++    static int getAlsaDevice();
++
+     static PrimaryMixer& getInstance();
+ 
+   private:
+-    PrimaryMixer() : alsa::Mixer(kAlsaCard) {}
++    PrimaryMixer() : alsa::Mixer(getAlsaCard()) {}
+ };
+ 
+ }  // namespace aidl::android::hardware::audio::core::primary
+diff --git a/audio/aidl/default/primary/StreamPrimary.cpp b/audio/aidl/default/primary/StreamPrimary.cpp
+index ac0d302..7c65566 100644
+--- a/audio/aidl/default/primary/StreamPrimary.cpp
++++ b/audio/aidl/default/primary/StreamPrimary.cpp
+@@ -178,7 +178,7 @@ bool StreamPrimary::isStubStream() {
+ StreamPrimary::AlsaDeviceId StreamPrimary::getCardAndDeviceId(
+         const std::vector<AudioDevice>& devices) {
+     if (devices.empty() || devices[0].address.getTag() != AudioDeviceAddress::id) {
+-        return kDefaultCardAndDeviceId;
++        return defaultCardAndDeviceId();
+     }
+     std::string deviceAddress = devices[0].address.get<AudioDeviceAddress::id>();
+     AlsaDeviceId cardAndDeviceId;
+@@ -186,7 +186,7 @@ StreamPrimary::AlsaDeviceId StreamPrimary::getCardAndDeviceId(
+         suffixPos == std::string::npos ||
+         sscanf(deviceAddress.c_str() + suffixPos, "CARD_%d_DEV_%d", &cardAndDeviceId.first,
+                &cardAndDeviceId.second) != 2) {
+-        return kDefaultCardAndDeviceId;
++        return defaultCardAndDeviceId();
+     }
+     LOG(DEBUG) << __func__ << ": parsed with card id " << cardAndDeviceId.first << ", device id "
+                << cardAndDeviceId.second;

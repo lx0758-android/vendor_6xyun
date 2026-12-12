@@ -1,0 +1,10 @@
+cc_prebuilt_library_static {
+    name: "librkaiq_afd",
+    vendor: true,
+    arch: {
+        arm: { srcs: ["android/arm/librkaiq_afd.a.356x"] },
+        arm64: { srcs: ["android/arm64/librkaiq_afd.a.356x"] },
+    },
+    strip: { none: true },
+}
+

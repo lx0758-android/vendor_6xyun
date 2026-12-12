@@ -1,0 +1,9 @@
+# 6xyun 自研 camera HAL 的厂商策略
+#
+# 执行类型与域沿用 AOSP 的 hal_camera_default：
+#   - system/sepolicy/vendor/hal_camera_default.te 已定义域与 hal_camera 服务属性，
+#     因此自动获得 video_device(/dev/video1) 读写、hal_camera_service 注册权限；
+#   - 这里只补图形 mapper/allocator 客户端权限：HAL 用 libui 的 GraphicBufferMapper
+#     导入 framework 的 gralloc buffer 并 lockYCbCr 写入 NV12。
+
+hal_client_domain(hal_camera_default, hal_graphics_allocator)
