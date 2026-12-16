@@ -90,7 +90,7 @@ rkaiq / camera HAL 读不到 module/lens/facing。vendor 驱动与 Rockchip ISP 
 | `include/uapi/linux/rk-camera-module.h` | 同名 | `ov5647.c`、ISP `dev.c` |
 | `include/uapi/linux/rk-preisp.h` | 同名 | `isp_params_v21.c` |
 | `include/uapi/linux/rk-isp21-config.h` | 同名 | `isp/version.h`、`capture_v21.c` |
-| `include/soc/rockchip/rockchip_iommu.h` | 同名（需适配） | `hw.c` |
+| `include/soc/rockchip/rockchip_iommu.h` | 同名（0002 新增，0009 配套实现） | `hw.c` |
 | `include/soc/rockchip/rockchip-system-status.h` | 同名 | `dev.c` |
 | `include/dt-bindings/soc/rockchip-system-status.h` | 同名 | 上一行的 `SYS_STATUS_ISP` |
 
@@ -126,6 +126,11 @@ rkaiq / camera HAL 读不到 module/lens/facing。vendor 驱动与 Rockchip ISP 
 | `0006-arm64-dts-rockchip-camera.patch` | SoC DTS 增加 rkisp/DPHY 节点，板级共享 dtsi 增加 OV5647 与链路 |
 | `0007-build-enable-camera.patch` | 内核 fragment、模块清单 |
 | `0008-media-enable-hantro-jpeg.patch` | 启用 RK3566 独立 Hantro JPEG 编码器（`CONFIG_VIDEO_HANTRO*` + `hantro.ko` 模块清单），供自研 HAL 走 V4L2 硬件 JPEG |
+| `0009-media-iommu-add-rockchip-vendor-extensions.patch` | 在 6.18 `rockchip-iommu.c` 补齐 `rockchip_iommu_*` 导出扩展，供 rkisp 启用 IOMMU |
+| `0010-videobuf2-cma-sg-use-pages-when-iommu.patch` | IOMMU 模式下 `vb2_cma_sg` 改走散页 + IOMMU 映射，不再占用 CMA |
+| `0011-media-rkisp-refresh-pipeline-on-sensor-mode-change.patch` | 传感器模式切换（5MP↔1080p）时在 start_streaming / MP S_FMT 前刷新 ISP 输入/裁剪/path 默认格式，避免尺寸被 clamp 或不出流 |
+| `0012-media-rga-honor-dmabuf-data-offset.patch` | RGA 在 NV12 单平面 DMABUF 上使用 `data_offset` 作为 UV 平面偏移，支持 gralloc 带高度对齐/UV 偏移的布局 |
+| `0013-media-videobuf2-honor-capture-dmabuf-data-offset.patch` | vb2 多平面 CAPTURE 类型 DMABUF 也透传用户态 `data_offset`，使 rkisp/RGA 能按 gralloc 对齐后的 UV 偏移直写（1080 对齐到 1088） |
 
 `0003` 约 4 MB，因为整体包含 vendor ISP 目录；只编译 V21 分支。
 
@@ -155,12 +160,13 @@ rkaiq / camera HAL 读不到 module/lens/facing。vendor 驱动与 Rockchip ISP 
 
 3. **`rockchip_iommu_*` 辅助函数不存在**
    6.18 的 `rockchip-iommu.c` 没有 vendor 的 `rockchip_iommu_enable/disable/
-   mask_irq/unmask_irq/is_enabled/pagefault_done/force_reset`。首轮回移把
-   `include/soc/rockchip/rockchip_iommu.h` 改为始终走 inline fallback：
-   `enable/disable` 返回 0，`mask_irq/unmask_irq` 为空操作，`is_enabled` 返回 true。
-   ISP 只依赖它们做复位前后的中断屏蔽与运行时电源，fallback 不改变主流程。
-   若实测出现 IOMMU 页错误或复位卡死，再评估把 vendor iommu 扩展移植到
-   `drivers/iommu/rockchip-iommu.c`，不在首轮扩大改动面。
+   mask_irq/unmask_irq/is_enabled/force_reset/pagefault_done/get_iommu_base`。
+   0009 在 6.18 主线 `rockchip-iommu.c` 上补齐这些导出函数（复用现有的 stall/
+   reset/disable 内部实现，并跟踪 `iommu_enabled` 状态），0002 的
+   `include/soc/rockchip/rockchip_iommu.h` 恢复真实声明（不再走 inline fallback）。
+   打开 `rkisp_mmu` 后 `is_dma_contig=false`：0010 让 `vb2_cma_sg` 的
+   `alloc_compacted` 走散页分配 + `dma_map_sgtable`，由 IOMMU 映射成连续 IOVA，
+   不再占用 CMA。
 
 4. **`rockchip_set_system_status()` / `clear` 不存在**
    `include/soc/rockchip/rockchip-system-status.h` 依赖
@@ -279,7 +285,11 @@ git clean -fd -- drivers/media/platform/rockchip/isp \
 ## 已知限制
 
 - 首轮以“能编译、能 probe、能抓帧”为退出标准，不追求全部画质调优。
-- `rockchip_iommu_*` 使用 fallback，且首轮关闭 `rkisp_mmu`，ISP 走 CMA 直连；IOMMU 翻译问题留作后续独立优化。
+- `rkisp_mmu` 已启用、`rkisp` 带 `iommus`，ISP 走 IOMMU 映射（散页 buffer 经 IOMMU 成连续 IOVA，不占 CMA）。
+- `iommu_data_ops_v2` 的页表分配使用 `GFP_DMA32`：8GB 板上 `GFP_KERNEL` 可能把 DTE/PTE 分配到 4GB 以上，导致 IOMMU DTE fetch BUS_ERROR。
+- 传感器模式切换由 HAL 通过 `/dev/v4l-subdev*`（ov5647）S_FMT 完成；rkisp 在 start_streaming / MP S_FMT 前按 sensor 当前格式刷新 pipeline（0011），rkaiq server 在 STREAM_START 后读取实际 sensor 分辨率重新 prepare，并按 1080p=30fps / 5MP=15fps 固定 AE 帧率。
+- 回退：`&rkisp_mmu { status = "disabled"; }` 并移除 `&rkisp { iommus = <&rkisp_mmu>; }` 即回到 CMA 连续路径（`is_dma_contig=true`）。
+- `rkisp_mmu` 与 `rkisp` 同在 `0xfdff0000` 窗口：iommu 先 probe 占用 `0xfdff1a00`，rkisp 的 `devm_ioremap_resource` 返回 `-EBUSY` 后走驱动内 `devm_ioremap` 回退，属预期行为。
 - `rkisp` 首帧写入 dummy buffer，抓单帧可能得到平场，验收至少抓 2 帧。
 - 只启用 ISP V21；其它 ISP 版本的源码随目录保留但不编译。
 - 720p60、HDR、4K、双摄不在本补丁范围内。

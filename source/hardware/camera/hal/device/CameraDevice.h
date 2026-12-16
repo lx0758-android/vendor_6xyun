@@ -62,7 +62,15 @@ class CameraDevice : public BnCameraDevice {
     ndk::ScopedAStatus turnOnTorchWithStrengthLevel(int32_t strength) override;
     ndk::ScopedAStatus getTorchStrengthLevel(int32_t *strength) override;
 
+    // 会话实际采集尺寸；用于按采集能力给出默认请求参数（帧率等）。
+    struct CaptureSize {
+        int32_t width = 0;
+        int32_t height = 0;
+    };
+
     CameraMetadata constructDefaultRequestSettingsImpl(RequestTemplate tpl) const;
+    CameraMetadata constructDefaultRequestSettingsImpl(RequestTemplate tpl,
+                                                       CaptureSize capture) const;
     static bool isStreamCombinationSupportedImpl(const StreamConfiguration &cfg);
 
     // 静态能力，供 session 与 metadata 使用。

@@ -259,6 +259,17 @@ void rkisp_cl_deinit(void* cl_ctx);
 int rkisp_cl_get_wbgain(void* cl_ctx,
                         struct rkisp_cl_prepare_params_s *params);
 
+/*
+ * Set the fixed AE frame rate (manual fps).
+ * Args:
+ *    |cl_ctx|: current CL context.
+ *    |fps|: target fps.
+ * Returns:
+ *    -EINVAL: failed
+ *    0      : success
+ */
+int rkisp_cl_set_frame_rate(void* cl_ctx, int fps);
+
 #ifdef __cplusplus
 }
 #endif // __cplusplus

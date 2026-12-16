@@ -17,9 +17,21 @@
 #define LOG_TAG "6xyun-camera-rkisp"
 
 #include <algorithm>
+#include <cerrno>
+#include <cstdio>
 #include <cstring>
 
+#include <fcntl.h>
+#include <linux/media-bus-format.h>
+#include <linux/v4l2-subdev.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include <android-base/properties.h>
 #include <log/log.h>
+
+#include <map>
 #include <system/graphics.h>
 #include <ui/GraphicBufferMapper.h>
 #include <ui/Rect.h>
@@ -48,6 +60,77 @@ bool isSupportedFormat(const int format) {
 
 bool isSupportedSize(const int32_t width, const int32_t height) {
     return (width == 1920 && height == 1080) || (width == 2592 && height == 1944);
+}
+
+// 把 OV5647 切到对应传感器模式：1080p 采集是 1080p30 模式，5MP 采集是
+// 2592x1944@15 模式。不切换传感器模式时 ISP 只是把 5MP@15 裁成 1080p。
+bool setSensorMode(const int width, const int height) {
+    for (int i = 0; i < 16; ++i) {
+        char path[40];
+        snprintf(path, sizeof(path), "/dev/v4l-subdev%d", i);
+        int fd = open(path, O_RDWR | O_CLOEXEC);
+        if (fd < 0) {
+            continue;
+        }
+
+        bool isSensor = false;
+        char namePath[64];
+        snprintf(namePath, sizeof(namePath), "/sys/class/video4linux/v4l-subdev%d/name", i);
+        int nfd = open(namePath, O_RDONLY | O_CLOEXEC);
+        if (nfd >= 0) {
+            char name[64] {};
+            const ssize_t n = read(nfd, name, sizeof(name) - 1);
+            close(nfd);
+            if (n > 0 && strstr(name, "ov5647") != nullptr) {
+                isSensor = true;
+            }
+        }
+        if (!isSensor) {
+            struct v4l2_capability cap {};
+            if (ioctl(fd, VIDIOC_QUERYCAP, &cap) == 0 &&
+                (strstr(reinterpret_cast<char *>(cap.driver), "ov5647") != nullptr ||
+                 strstr(reinterpret_cast<char *>(cap.card), "ov5647") != nullptr)) {
+                isSensor = true;
+            }
+        }
+        if (!isSensor) {
+            close(fd);
+            continue;
+        }
+
+        struct v4l2_subdev_format fmt {};
+        fmt.pad = 0;
+        fmt.which = V4L2_SUBDEV_FORMAT_ACTIVE;
+        if (ioctl(fd, VIDIOC_SUBDEV_G_FMT, &fmt) < 0) {
+            ALOGE("%s: G_FMT on %s failed: %s", __func__, path, strerror(errno));
+            close(fd);
+            return false;
+        }
+        if (static_cast<int>(fmt.format.width) == width &&
+            static_cast<int>(fmt.format.height) == height) {
+            ALOGI("%s: sensor already %dx%d (%s)", __func__, width, height, path);
+            close(fd);
+            return true;
+        }
+
+        const int oldWidth = fmt.format.width;
+        const int oldHeight = fmt.format.height;
+        fmt.format.width = width;
+        fmt.format.height = height;
+        fmt.format.code = MEDIA_BUS_FMT_SBGGR10_1X10;
+        if (ioctl(fd, VIDIOC_SUBDEV_S_FMT, &fmt) < 0) {
+            ALOGE("%s: S_FMT %dx%d on %s failed: %s", __func__, width, height, path,
+                  strerror(errno));
+            close(fd);
+            return false;
+        }
+        ALOGI("%s: sensor mode %dx%d -> %ux%u (%s)", __func__, oldWidth, oldHeight,
+              fmt.format.width, fmt.format.height, path);
+        close(fd);
+        return true;
+    }
+    ALOGE("%s: no ov5647 subdev found", __func__);
+    return false;
 }
 
 // 把一块 NV12 源写入 framework 的 YUV buffer（含 fence 等待与 plane 拷贝）。
@@ -109,17 +192,76 @@ bool writeNv12(CachedStreamBuffer *csb, const uint8_t *y, const int yStride, con
     return true;
 }
 
+// framework buffer 的实际 NV12 布局。minigbm 常见 layout 是 height 按 16 对齐
+// （例如 1080 -> 1088），UV 平面在 ystride * alignedHeight，而非 width*height。
+struct BufferLayout {
+    bool valid = false;
+    bool direct = false;   // ystride/cstride == width，chroma_step == 2
+    size_t ystride = 0;
+    size_t cstride = 0;
+    size_t chromaStep = 0;
+    size_t uvOffset = 0;
+    size_t alignedHeight = 0;
+};
+
+std::map<int64_t, BufferLayout> gLayoutCache;
+
+void clearBufferLayoutCache() { gLayoutCache.clear(); }
+
+const BufferLayout *getBufferLayout(CachedStreamBuffer *csb, int width, int height,
+                                    const char *tag) {
+    static std::map<int64_t, BufferLayout> &cache = gLayoutCache;
+    const int64_t key = (static_cast<int64_t>(csb->getStreamId()) << 40) |
+                        (static_cast<int64_t>(width) << 20) | height;
+    const auto it = cache.find(key);
+    if (it != cache.end()) {
+        return &it->second;
+    }
+
+    BufferLayout layout;
+    android::GraphicBufferMapper &mapper = android::GraphicBufferMapper::get();
+    android_ycbcr ycbcr {};
+    const android::Rect bounds(width, height);
+    if (mapper.lockYCbCr(csb->getBuffer(),
+                         static_cast<uint32_t>(BufferUsage::CPU_READ_OFTEN), bounds,
+                         &ycbcr) == android::NO_ERROR) {
+        layout.valid = true;
+        layout.ystride = ycbcr.ystride;
+        layout.cstride = ycbcr.cstride;
+        layout.chromaStep = ycbcr.chroma_step;
+        layout.uvOffset = reinterpret_cast<const uint8_t *>(ycbcr.cb) -
+                          reinterpret_cast<const uint8_t *>(ycbcr.y);
+        layout.alignedHeight = layout.ystride ? layout.uvOffset / layout.ystride : 0;
+        layout.direct = layout.ystride == static_cast<size_t>(width) &&
+                        layout.cstride == static_cast<size_t>(width) &&
+                        layout.chromaStep == 2 &&
+                        layout.alignedHeight >= static_cast<size_t>(height) &&
+                        layout.uvOffset == layout.ystride * layout.alignedHeight;
+        ALOGI("%s: layout %dx%d ystride=%zu cstride=%zu step=%zu uvOff=%zu alignedH=%zu -> %s",
+              tag, width, height, layout.ystride, layout.cstride, layout.chromaStep,
+              layout.uvOffset, layout.alignedHeight, layout.direct ? "direct" : "cpu-fallback");
+        mapper.unlock(csb->getBuffer());
+    } else {
+        ALOGW("%s: lockYCbCr failed, cpu-fallback", tag);
+    }
+    const auto [inserted, _] = cache.emplace(key, layout);
+    (void)inserted;
+    return &cache[key];
+}
+
 }  // namespace
 
-bool RkispCamera::configure(const std::vector<StreamTarget> &targets) {
+bool RkispCamera::configure(const std::vector<StreamTarget> &targets,
+                            const int32_t directStreamId) {
     if (targets.empty()) {
         ALOGE("%s: no stream targets", __func__);
         return false;
     }
+    mDirectStreamId = directStreamId;
+    clearBufferLayoutCache();
 
     int32_t captureWidth = 0;
     int32_t captureHeight = 0;
-    bool hasPreview = false;
     bool hasJpeg = false;
     for (const auto &target : targets) {
         if (!isSupportedFormat(target.format) || !isSupportedSize(target.width, target.height)) {
@@ -133,9 +275,6 @@ bool RkispCamera::configure(const std::vector<StreamTarget> &targets) {
             hasJpeg = true;
             continue;
         }
-        if (target.width == 1920 && target.height == 1080) {
-            hasPreview = true;
-        }
         const int64_t area = static_cast<int64_t>(target.width) * target.height;
         if (area > static_cast<int64_t>(captureWidth) * captureHeight) {
             captureWidth = target.width;
@@ -147,32 +286,84 @@ bool RkispCamera::configure(const std::vector<StreamTarget> &targets) {
         ALOGE("%s: no YUV stream target", __func__);
         return false;
     }
+    bool hasMixedOutputSizes = false;
+    for (const auto &target : targets) {
+        if (target.format != HAL_PIXEL_FORMAT_BLOB &&
+            (target.width != captureWidth || target.height != captureHeight)) {
+            hasMixedOutputSizes = true;
+            break;
+        }
+    }
     if (hasJpeg && !mJpeg.open("/dev/video14")) {
         ALOGW("%s: Hantro JPEG encoder unavailable, BLOB stream will fail", __func__);
     }
 
     const auto applyTargets = [&]() {
-        mTargets.clear();
         for (const auto &target : targets) {
-            mTargets.emplace(target.id, target);
+            mTargets[target.id] = target;
         }
     };
 
+    const auto findRgaTarget = [&]() -> const StreamTarget * {
+        // 优先缩放输出（如 5MP -> 1080 预览）。A 模式下 direct 流之外的
+        // 同尺寸预览（IMPLEMENTATION_DEFINED）也交给 RGA，从 direct dmabuf
+        // 直写预览 buffer，避免 CPU 拷贝拖低帧率。
+        const StreamTarget *sameSize = nullptr;
+        for (const auto &target : targets) {
+            if (target.format == HAL_PIXEL_FORMAT_BLOB || target.id == mDirectStreamId) {
+                continue;
+            }
+            if (target.width != captureWidth || target.height != captureHeight) {
+                return &target;
+            }
+            if (sameSize == nullptr) {
+                sameSize = &target;
+            }
+        }
+        if (mDmabufMode && sameSize != nullptr &&
+            sameSize->format == static_cast<int>(PixelFormat::IMPLEMENTATION_DEFINED)) {
+            return sameSize;
+        }
+        return nullptr;
+    };
+
     const auto applyRga = [&]() {
-        if (captureWidth == 2592 && captureHeight == 1944 && hasPreview) {
-            if (mRgaConfigured) {
+        const StreamTarget *rgaTarget = findRgaTarget();
+        if (rgaTarget != nullptr) {
+            if (mRgaConfigured && mRgaDstWidth == rgaTarget->width &&
+                mRgaDstHeight == rgaTarget->height) {
                 return;
             }
-            const int cropWidth = captureWidth;
-            int cropHeight = cropWidth * 1080 / 1920;
-            cropHeight &= ~1;
-            mRgaCropX = 0;
-            mRgaCropY = ((captureHeight - cropHeight) / 2) & ~1;
+            int cropX = 0;
+            int cropY = 0;
+            int cropWidth = captureWidth;
+            int cropHeight = captureHeight;
+            if (rgaTarget->width != captureWidth || rgaTarget->height != captureHeight) {
+                cropHeight = cropWidth * rgaTarget->height / rgaTarget->width;
+                cropHeight &= ~1;
+                cropX = 0;
+                cropY = ((captureHeight - cropHeight) / 2) & ~1;
+            }
+            if (mRgaConfigured) {
+                mRga.close();
+                mRgaConfigured = false;
+            }
+            mRgaCropX = cropX;
+            mRgaCropY = cropY;
             mRgaSrcWidth = cropWidth;
             mRgaSrcHeight = cropHeight;
-            mRgaConfigured = mRga.configure(cropWidth, cropHeight, 1920, 1080);
+            mRgaDstWidth = rgaTarget->width;
+            mRgaDstHeight = rgaTarget->height;
+            mRgaDstBufferHeight = (rgaTarget->height + 15) & ~15;
+            // framework 直写 buffer 高度按 16 对齐（1080 -> 1088），ISP MMAP buffer 紧凑。
+            // RGA OUTPUT 格式用真实 buffer 高度，CROP 只取可见区域。
+            const int srcBufferHeight =
+                    mDmabufMode ? ((captureHeight + 15) & ~15) : captureHeight;
+            mRgaConfigured = mRga.configure(captureWidth, captureHeight, srcBufferHeight, cropX,
+                                            cropY, cropWidth, cropHeight, rgaTarget->width,
+                                            rgaTarget->height, mRgaDstBufferHeight);
             if (!mRgaConfigured) {
-                ALOGW("%s: RGA unavailable, preview falls back to center crop", __func__);
+                ALOGW("%s: RGA unavailable, output falls back to CPU copy", __func__);
             }
         } else if (mRgaConfigured) {
             mRga.close();
@@ -180,18 +371,31 @@ bool RkispCamera::configure(const std::vector<StreamTarget> &targets) {
         }
     };
 
-    // 采集尺寸不变时不要 stop/start V4L2：rkaiq 会因流停止而重新初始化，
-    // 若 HAL 已经重新 STREAMON，ISP 可能只出一帧就停住。
+    const bool wantDirect =
+            directStreamId >= 0 && !hasMixedOutputSizes &&
+            android::base::GetBoolProperty("debug.6xyun.camera.isp_direct", true);
+
+    // 采集尺寸和 DMABUF 模式都不变时就地重配，绝不能中途 STREAMOFF/STREAMON：
+    // rkaiq server 在 STREAM_STOP 后会关闭并重新订阅事件 fd，紧跟着的
+    // STREAM_START 可能丢失，导致 3A 不再启动、ISP 一直不出帧。
+    // 1080p 会话开局即 DMABUF，录像新增编码流只在这里追加 RGA 目标。
     if (mConfigured && mCapture.isStreaming() && captureWidth == mWidth &&
-        captureHeight == mHeight) {
+        captureHeight == mHeight && mDmabufMode == wantDirect) {
         applyTargets();
         applyRga();
-        ALOGI("%s: reconfigure in place, capture=%dx%d, %zu target(s), rga=%s", __func__,
-              mWidth, mHeight, mTargets.size(), mRgaConfigured ? "on" : "off");
+        ALOGI("%s: reconfigure in place, capture=%dx%d, %zu target(s), rga=%s direct=%d", __func__,
+              mWidth, mHeight, mTargets.size(), mRgaConfigured ? "on" : "off", mDirectStreamId);
         return true;
     }
 
     close();
+
+    mDmabufMode = false;
+
+    if (!setSensorMode(captureWidth, captureHeight)) {
+        ALOGW("%s: failed to select sensor mode %dx%d, keep current mode", __func__,
+              captureWidth, captureHeight);
+    }
 
     if (!mCapture.open(kDevicePath)) {
         return false;
@@ -200,9 +404,19 @@ bool RkispCamera::configure(const std::vector<StreamTarget> &targets) {
         mCapture.close();
         return false;
     }
-    if (!mCapture.requestBuffers(4)) {
-        mCapture.close();
-        return false;
+
+    if (wantDirect) {
+        mDmabufMode = mCapture.requestBuffersDmabuf(3);
+        if (!mDmabufMode) {
+            ALOGW("%s: dmabuf capture setup failed, fallback to mmap", __func__);
+        }
+    }
+    if (!mDmabufMode) {
+        mDirectStreamId = -1;
+        if (!mCapture.requestBuffers(4)) {
+            mCapture.close();
+            return false;
+        }
     }
     if (!mCapture.start()) {
         mCapture.close();
@@ -218,10 +432,14 @@ bool RkispCamera::configure(const std::vector<StreamTarget> &targets) {
     mRgaCropY = 0;
     mRgaSrcWidth = 0;
     mRgaSrcHeight = 0;
+    mRgaDstWidth = 0;
+    mRgaDstHeight = 0;
+    mRgaDstBufferHeight = 0;
     applyRga();
 
-    ALOGI("%s: capture=%dx%d, %zu target(s), rga=%s", __func__, mWidth, mHeight,
-          mTargets.size(), mRgaConfigured ? "on" : "off");
+    ALOGI("%s: capture=%dx%d, %zu target(s), rga=%s direct=%d dmabuf=%d", __func__, mWidth,
+          mHeight, mTargets.size(), mRgaConfigured ? "on" : "off", mDirectStreamId,
+          mDmabufMode ? 1 : 0);
     return true;
 }
 
@@ -238,6 +456,8 @@ void RkispCamera::close() {
     mConfigured = false;
     mWidth = 0;
     mHeight = 0;
+    mDmabufMode = false;
+    mMappedDirect = nullptr;
 }
 
 bool RkispCamera::waitFrame(RkispFrame *frame, const int timeoutMs) {
@@ -248,16 +468,106 @@ bool RkispCamera::waitFrame(RkispFrame *frame, const int timeoutMs) {
 }
 
 void RkispCamera::releaseFrame(const int index) {
-    if (index >= 0) {
+    if (index >= 0 && !mDmabufMode) {
         mCapture.queueFrame(index);
     }
 }
 
-bool RkispCamera::fill(CachedStreamBuffer *csb, const RkispFrame &frame) {
-    if (csb == nullptr || frame.data == nullptr || frame.uv == nullptr) {
+bool RkispCamera::queueDirect(CachedStreamBuffer *csb) {
+    if (!mDmabufMode || csb == nullptr) {
         return false;
     }
+    if (!csb->waitAcquireFence(1000)) {
+        return false;
+    }
+    const int fd = csb->getDmabufFd();
+    if (fd < 0) {
+        ALOGE("%s: no dmabuf fd for stream %d", __func__, csb->getStreamId());
+        return false;
+    }
+    const BufferLayout *layout = getBufferLayout(csb, mWidth, mHeight, "isp");
+    if (layout == nullptr || !layout->direct) {
+        ALOGW("%s: direct buffer layout not usable for ISP", __func__);
+        return false;
+    }
+    const int slot = mCapture.acquireSlot();
+    if (slot < 0) {
+        ALOGE("%s: no free slot", __func__);
+        return false;
+    }
+    const size_t uvSize = layout->ystride * (static_cast<size_t>(mHeight) / 2);
+    (void)uvSize;
+    /* gralloc 可能把 UV 放在 stride*alignedHeight；由内核 vb2 透传 data_offset。 */
+    const size_t uvOffset = layout->uvOffset;
+    if (!mCapture.queueDmabuf(slot, fd, 0, uvOffset)) {
+        return false;
+    }
+    return true;
+}
 
+bool RkispCamera::mapDirectFrame(CachedStreamBuffer *csb, RkispFrame *frame) {
+    if (csb == nullptr || frame == nullptr) {
+        return false;
+    }
+    unmapDirectFrame();
+    android::GraphicBufferMapper &mapper = android::GraphicBufferMapper::get();
+    android_ycbcr ycbcr {};
+    const android::Rect bounds(frame->width, frame->height);
+    if (mapper.lockYCbCr(csb->getBuffer(),
+                         static_cast<uint32_t>(BufferUsage::CPU_READ_OFTEN), bounds,
+                         &ycbcr) != android::NO_ERROR) {
+        return false;
+    }
+    frame->data = static_cast<const uint8_t *>(ycbcr.y);
+    frame->uv = static_cast<const uint8_t *>(ycbcr.cb);
+    frame->stride = static_cast<int>(ycbcr.ystride);
+    frame->uvStride = static_cast<int>(ycbcr.cstride);
+    frame->uvOffset = reinterpret_cast<const uint8_t *>(ycbcr.cb) -
+                      reinterpret_cast<const uint8_t *>(ycbcr.y);
+    mMappedDirect = csb;
+    return frame->data != nullptr && frame->uv != nullptr;
+}
+
+bool RkispCamera::finishDirect(CachedStreamBuffer *csb) {
+    if (csb == nullptr) {
+        return false;
+    }
+    // ISP 已按 gralloc 报告的 UV 偏移（对齐高度）写入，不再补 padding。
+    return getBufferLayout(csb, mWidth, mHeight, "isp") != nullptr;
+}
+
+void RkispCamera::unmapDirectFrame() {
+    if (mMappedDirect != nullptr) {
+        android::GraphicBufferMapper::get().unlock(mMappedDirect->getBuffer());
+        mMappedDirect = nullptr;
+    }
+}
+
+bool RkispCamera::needsCpu(CachedStreamBuffer *csb, CachedStreamBuffer *direct) const {
+    if (csb == nullptr) {
+        return false;
+    }
+    if (mDmabufMode && csb == direct) {
+        return false;
+    }
+    const auto it = mTargets.find(csb->getStreamId());
+    if (it == mTargets.end()) {
+        return true;
+    }
+    const StreamTarget &target = it->second;
+    if (target.format == HAL_PIXEL_FORMAT_BLOB) {
+        return true;
+    }
+    if (mRgaConfigured && target.width == mRgaDstWidth && target.height == mRgaDstHeight) {
+        return false;
+    }
+    return true;
+}
+
+bool RkispCamera::fill(CachedStreamBuffer *csb, const RkispFrame &frame) {
+    if (csb == nullptr) {
+        return false;
+    }
     const auto it = mTargets.find(csb->getStreamId());
     if (it == mTargets.end()) {
         ALOGE("%s: unknown stream id %d", __func__, csb->getStreamId());
@@ -268,6 +578,10 @@ bool RkispCamera::fill(CachedStreamBuffer *csb, const RkispFrame &frame) {
     if (target.format == HAL_PIXEL_FORMAT_BLOB) {
         // BLOB 按采集帧的实际尺寸编码（API1 下是 1080p）；Hantro 的 16 像素
         // 对齐由编码器内部补齐，JPEG 末尾写入 camera3_jpeg_blob。
+        if (frame.data == nullptr || frame.uv == nullptr) {
+            ALOGW("%s: CPU frame unavailable for BLOB stream", __func__);
+            return false;
+        }
         return mJpeg.encode(csb, frame, kJpegQuality);
     }
 
@@ -277,33 +591,34 @@ bool RkispCamera::fill(CachedStreamBuffer *csb, const RkispFrame &frame) {
         return false;
     }
 
+    // RGA 直写 framework buffer（B）：读 frame 的 dmabuf，写目标 buffer 的 dmabuf。
+    // framework NV12 的 UV 偏移通常按 height 对齐（如 1080 -> 1088），RGA 的
+    // CAPTURE 高度已按 mRgaDstBufferHeight 配置并用 COMPOSE 只写可见区域。
+    if (mRgaConfigured && target.width == mRgaDstWidth && target.height == mRgaDstHeight) {
+        const BufferLayout *layout = getBufferLayout(csb, target.width, target.height, "rga");
+        const int dstFd = csb->getDmabufFd();
+        if (layout != nullptr && layout->direct && dstFd >= 0 &&
+            csb->waitAcquireFence(1000) &&
+            mRga.scaleTo(frame, dstFd, layout->uvOffset)) {
+            mRga.release();
+            return true;
+        }
+        ALOGW("%s: RGA direct write unavailable, falling back to CPU copy", __func__);
+    }
+
+    // 以下为 CPU 拷贝/裁剪路径，必须有可读的 CPU 帧（BLOB 或 A 路径会先 mapDirectFrame）。
+    if (frame.data == nullptr || frame.uv == nullptr) {
+        ALOGW("%s: CPU frame unavailable for stream %d", __func__, csb->getStreamId());
+        return false;
+    }
+
     // 同尺寸：直接拷贝。
     if (target.width == frame.width && target.height == frame.height) {
         return writeNv12(csb, frame.data, frame.stride, frame.uv, frame.uvStride, target.width,
                          target.height);
     }
 
-    // 5MP -> 1080p：优先用 RGA 硬件缩放（先裁成 16:9），失败则退回中心裁剪。
-    if (mRgaConfigured && target.width == 1920 && target.height == 1080) {
-        RkispFrame cropped = frame;
-        cropped.data = frame.data + static_cast<size_t>(mRgaCropY) * frame.stride + mRgaCropX;
-        cropped.uv = frame.uv + static_cast<size_t>(mRgaCropY / 2) * frame.uvStride + mRgaCropX;
-        cropped.width = mRgaSrcWidth;
-        cropped.height = mRgaSrcHeight;
-        RgaConverter::Frame scaled;
-        if (mRga.scale(cropped, &scaled)) {
-            const bool ok = writeNv12(csb, scaled.data, scaled.stride, scaled.uv,
-                                      scaled.uvStride, scaled.width, scaled.height);
-            mRga.release();
-            if (ok) {
-                return true;
-            }
-        } else {
-            ALOGW("%s: RGA scale failed, falling back to center crop", __func__);
-        }
-    }
-
-    // 中心裁剪：大流（5MP）给小流（预览）做 16:9 裁切；同尺寸时偏移为 0。
+    // 中心裁剪：大流给小流做 16:9 裁切。
     int srcX = (frame.width - target.width) / 2;
     int srcY = (frame.height - target.height) / 2;
     srcX &= ~1;

@@ -35,6 +35,8 @@ struct RkispFrame {
     int height = 0;
     int stride = 0;    // Y 行字节数
     int uvStride = 0;  // UV 行字节数
+    int dmabufFd = -1; // 导出给 RGA 等下游的 dmabuf fd；导出失败为 -1
+    size_t uvOffset = 0; // NV12 的 UV 平面相对 Y 的字节偏移（gralloc 可能带高度对齐）
     int64_t timestampNs = 0;
 };
 
@@ -50,6 +52,8 @@ class RkispCapture {
     bool open(const std::string &path);
     bool setFormat(int width, int height);
     bool requestBuffers(int count);
+    // A 路径：CAPTURE 队列使用 DMABUF，由 HAL 按请求把 framework buffer 排入。
+    bool requestBuffersDmabuf(int count);
     bool start();
     void stop();
     void close();
@@ -61,14 +65,21 @@ class RkispCapture {
     void requestStop() { mStopRequested = true; }
     bool isStreaming() const { return mStreaming; }
 
+    bool isDmabufMode() const { return mDmabufMode; }
+    // DMABUF 模式下分配一个空闲槽位并以 fd 入队；返回槽位号，失败 -1。
+    int acquireSlot();
+    bool queueDmabuf(int index, int fd, size_t length, size_t dataOffset = 0);
+
     int width() const { return mWidth; }
     int height() const { return mHeight; }
     int stride() const { return mStride; }
+    size_t sizeImage() const { return mSizeImage; }
 
   private:
     struct MappedBuffer {
         std::vector<void *> planes;
         std::vector<size_t> lengths;
+        std::vector<int> fds;  // VIDIOC_EXPBUF 导出的 dmabuf，失败为 -1
     };
 
     bool queryCapabilities();
@@ -82,8 +93,14 @@ class RkispCapture {
     int mHeight = 0;
     int mStride = 0;
     int mUvStride = 0;
+    size_t mSizeImage = 0;
     int mNumPlanes = 0;
     std::vector<MappedBuffer> mBuffers;
+    bool mDmabufMode = false;
+    std::vector<int> mSlotFds;
+    std::vector<size_t> mSlotLengths;
+    std::vector<size_t> mSlotUvOffsets;
+    std::vector<bool> mSlotBusy;
     std::atomic<bool> mStopRequested{false};
 };
 

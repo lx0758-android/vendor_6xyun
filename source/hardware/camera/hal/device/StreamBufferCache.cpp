@@ -107,6 +107,13 @@ CachedStreamBuffer::~CachedStreamBuffer() {
     }
 }
 
+int CachedStreamBuffer::getDmabufFd() const {
+    if (mBuffer == nullptr || mBuffer->numFds <= 0) {
+        return -1;
+    }
+    return mBuffer->data[0];
+}
+
 void CachedStreamBuffer::importAcquireFence(const NativeHandle &fence) {
     mAcquireFence = importAidlNativeHandleFence(fence);
     mProcessed = false;

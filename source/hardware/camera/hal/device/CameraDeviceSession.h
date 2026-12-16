@@ -101,7 +101,7 @@ class CameraDeviceSession : public BnCameraDeviceSession {
     void closeImpl();
     void captureThreadLoop();
     Status processOneRequest(const CaptureRequest &request);
-    void captureOne(PendingRequest &request);
+    void captureOne(PendingRequest &request, CachedStreamBuffer *direct, bool directQueued);
     void disposeRequest(PendingRequest &request);
     void sendResult(int32_t frameNumber, CameraMetadata result,
                     std::vector<StreamBuffer> outputBuffers);
@@ -114,6 +114,7 @@ class CameraDeviceSession : public BnCameraDeviceSession {
     std::shared_ptr<CameraDevice> mDevice;
     std::shared_ptr<ICameraDeviceCallback> mCallback;
     RkispCamera mCamera;
+    CameraDevice::CaptureSize mCaptureSize;
     StreamBufferCache mBufferCache;
     BlockingQueue<PendingRequest> mRequests;
     std::thread mCaptureThread;

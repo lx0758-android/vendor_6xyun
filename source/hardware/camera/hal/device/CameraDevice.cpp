@@ -475,7 +475,18 @@ ndk::ScopedAStatus CameraDevice::getTorchStrengthLevel(int32_t * /*strength*/) {
 }
 
 CameraMetadata CameraDevice::constructDefaultRequestSettingsImpl(const RequestTemplate tpl) const {
+    return constructDefaultRequestSettingsImpl(tpl, CaptureSize{});
+}
+
+CameraMetadata CameraDevice::constructDefaultRequestSettingsImpl(const RequestTemplate tpl,
+                                                                 const CaptureSize capture) const {
     CameraMetadataMap m;
+
+    // 帧率：录像或 1080p 采集走 30fps；5MP 采集（含 ZSL）为 15fps 硬件上限。
+    const bool is1080p = (capture.width == 1920 && capture.height == 1080);
+    const bool thirtyFps = (tpl == RequestTemplate::VIDEO_RECORD) || is1080p;
+    const int32_t fps = thirtyFps ? 30 : 15;
+    const int64_t frameDurationNs = thirtyFps ? 33333333 : kFrameDurationNs;
 
     m[ANDROID_COLOR_CORRECTION_MODE] = uint8_t(ANDROID_COLOR_CORRECTION_MODE_FAST);
     m[ANDROID_COLOR_CORRECTION_ABERRATION_MODE] =
@@ -485,7 +496,7 @@ CameraMetadata CameraDevice::constructDefaultRequestSettingsImpl(const RequestTe
     m[ANDROID_CONTROL_AE_EXPOSURE_COMPENSATION] = int32_t(0);
     m[ANDROID_CONTROL_AE_LOCK] = uint8_t(ANDROID_CONTROL_AE_LOCK_OFF);
     m[ANDROID_CONTROL_AE_MODE] = uint8_t(ANDROID_CONTROL_AE_MODE_ON);
-    m[ANDROID_CONTROL_AE_TARGET_FPS_RANGE].add<int32_t>(15).add<int32_t>(15);
+    m[ANDROID_CONTROL_AE_TARGET_FPS_RANGE].add<int32_t>(fps).add<int32_t>(fps);
     m[ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER] =
             uint8_t(ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER_IDLE);
     m[ANDROID_CONTROL_AF_MODE] = uint8_t(ANDROID_CONTROL_AF_MODE_OFF);
@@ -529,7 +540,7 @@ CameraMetadata CameraDevice::constructDefaultRequestSettingsImpl(const RequestTe
             .add<int32_t>(kSensorHeight - 1);
 
     m[ANDROID_SENSOR_EXPOSURE_TIME] = int64_t(10000000);
-    m[ANDROID_SENSOR_FRAME_DURATION] = int64_t(kFrameDurationNs);
+    m[ANDROID_SENSOR_FRAME_DURATION] = int64_t(frameDurationNs);
     m[ANDROID_SENSOR_SENSITIVITY] = int32_t(100);
 
     m[ANDROID_SHADING_MODE] = uint8_t(ANDROID_SHADING_MODE_OFF);

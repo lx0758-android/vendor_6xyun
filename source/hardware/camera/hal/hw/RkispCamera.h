@@ -48,12 +48,24 @@ class RkispCamera {
     RkispCamera(const RkispCamera &) = delete;
     RkispCamera &operator=(const RkispCamera &) = delete;
 
-    bool configure(const std::vector<StreamTarget> &targets);
+    bool configure(const std::vector<StreamTarget> &targets, int32_t directStreamId = -1);
     // 仅置停止标志，不释放映射；用于先让采集线程退出，再 close()。
     void requestStop() { mCapture.requestStop(); }
     void close();
     bool isConfigured() const { return mConfigured; }
     bool isStreaming() const { return mCapture.isStreaming(); }
+    bool isDmabufMode() const { return mDmabufMode; }
+    int32_t directStreamId() const { return mDirectStreamId; }
+    // 该输出流是否必须走 CPU 填充（BLOB 或没有 RGA 直写的流）。
+    bool needsCpu(CachedStreamBuffer *csb, CachedStreamBuffer *direct) const;
+
+    // A 路径：把 framework buffer 的 dmabuf 排入 ISP CAPTURE 队列。
+    bool queueDirect(CachedStreamBuffer *csb);
+    // 把 A 路径的 framework buffer 映射成 CPU 可读视图（供 JPEG/CPU 回退）。
+    bool mapDirectFrame(CachedStreamBuffer *csb, RkispFrame *frame);
+    void unmapDirectFrame();
+    // A 路径：确认 direct buffer 布局可用后返回。
+    bool finishDirect(CachedStreamBuffer *csb);
 
     // 阻塞等待一帧（内部按 stop 标志重试）。
     bool waitFrame(RkispFrame *frame, int timeoutMs = 200);
@@ -80,6 +92,12 @@ class RkispCamera {
     int mRgaCropY = 0;
     int mRgaSrcWidth = 0;
     int mRgaSrcHeight = 0;
+    int mRgaDstWidth = 0;
+    int mRgaDstHeight = 0;
+    int mRgaDstBufferHeight = 0;
+    bool mDmabufMode = false;
+    int32_t mDirectStreamId = -1;
+    CachedStreamBuffer *mMappedDirect = nullptr;
 };
 
 }  // namespace camera

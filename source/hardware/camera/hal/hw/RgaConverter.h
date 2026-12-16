@@ -26,40 +26,32 @@ namespace camera {
 struct RkispFrame;
 
 // /dev/video0（rockchip-rga）的 V4L2 M2M 封装：NV12 -> NV12 缩放。
-// 输入/输出都用 MMAP buffer；输出视图在下一次 release() 前有效。
+// OUTPUT 读 ISP 的 dmabuf，CAPTURE 直接写 framework buffer 的 dmabuf（零拷贝）。
 class RgaConverter {
   public:
-    struct Frame {
-        const uint8_t *data = nullptr;
-        size_t length = 0;
-        int width = 0;
-        int height = 0;
-        int stride = 0;
-        const uint8_t *uv = nullptr;
-        int uvStride = 0;
-    };
-
     RgaConverter() = default;
     ~RgaConverter() { close(); }
 
     RgaConverter(const RgaConverter &) = delete;
     RgaConverter &operator=(const RgaConverter &) = delete;
 
-    bool configure(int srcWidth, int srcHeight, int dstWidth, int dstHeight);
-    bool scale(const RkispFrame &src, Frame *out);
+    bool configure(int srcWidth, int srcHeight, int srcBufferHeight, int cropX, int cropY,
+                   int cropWidth, int cropHeight, int dstWidth, int dstVisibleHeight,
+                   int dstBufferHeight);
+    // 把 src 缩放/裁剪后直接写入 dstFd（framework buffer dmabuf）。
+    bool scaleTo(const RkispFrame &src, int dstFd, size_t dstDataOffset = 0);
     void release();
     void close();
 
-  private:
-    struct MappedBuffer {
-        void *addr = nullptr;
-        size_t length = 0;
-    };
+    int srcStride() const { return mSrcStride; }
 
+  private:
     bool openDevice();
-    bool setFormats(int srcWidth, int srcHeight, int dstWidth, int dstHeight);
-    bool requestAndMap(unsigned int type, int count, std::vector<MappedBuffer> *buffers);
-    bool queue(unsigned int type, int index, size_t length);
+    bool setFormats(int srcWidth, int srcBufferHeight, int dstWidth, int dstBufferHeight);
+    bool setCrop(int cropX, int cropY, int cropWidth, int cropHeight);
+    bool setCompose(int dstWidth, int dstVisibleHeight);
+    bool requestDmabuf(unsigned int type, int count);
+    bool queueDmabuf(unsigned int type, int index, int fd, size_t length, size_t dataOffset = 0);
     bool dequeue(unsigned int type, int *index, int timeoutMs);
     bool dequeueNow(unsigned int type, int *index);
     void drainOutputs();
@@ -67,15 +59,18 @@ class RgaConverter {
     int mFd = -1;
     int mSrcWidth = 0;
     int mSrcHeight = 0;
+    int mSrcBufferHeight = 0;
     int mDstWidth = 0;
     int mDstHeight = 0;
     int mSrcStride = 0;
     int mDstStride = 0;
+    int mDstVisibleHeight = 0;
+    int mDstBufferHeight = 0;
     bool mStreaming = false;
-    int mCaptureIndex = -1;
-    std::vector<MappedBuffer> mOutputBuffers;
-    std::vector<MappedBuffer> mCaptureBuffers;
+    int mOutputCount = 0;
+    int mCaptureCount = 0;
     std::vector<bool> mOutputBusy;
+    std::vector<bool> mCaptureBusy;
 };
 
 }  // namespace camera

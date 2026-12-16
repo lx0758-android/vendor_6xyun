@@ -137,6 +137,7 @@ bool RkispCapture::setFormat(const int width, const int height) {
         mNumPlanes = fmt.fmt.pix_mp.num_planes;
         mStride = fmt.fmt.pix_mp.plane_fmt[0].bytesperline;
         mUvStride = mStride;
+        mSizeImage = fmt.fmt.pix_mp.plane_fmt[0].sizeimage;
     } else {
         actualW = fmt.fmt.pix.width;
         actualH = fmt.fmt.pix.height;
@@ -144,6 +145,7 @@ bool RkispCapture::setFormat(const int width, const int height) {
         mNumPlanes = 1;
         mStride = fmt.fmt.pix.bytesperline;
         mUvStride = mStride;
+        mSizeImage = fmt.fmt.pix.sizeimage;
     }
 
     if (actualW != width || actualH != height || pixelFormat != V4L2_PIX_FMT_NV12) {
@@ -168,6 +170,7 @@ bool RkispCapture::requestBuffers(const int count) {
     if (mFd < 0) {
         return false;
     }
+    mDmabufMode = false;
 
     struct v4l2_requestbuffers req {};
     req.count = count;
@@ -210,6 +213,19 @@ bool RkispCapture::requestBuffers(const int count) {
             }
             mBuffers[i].planes.push_back(addr);
             mBuffers[i].lengths.push_back(length);
+
+            struct v4l2_exportbuffer expbuf {};
+            expbuf.type = req.type;
+            expbuf.index = i;
+            expbuf.plane = p;
+            expbuf.flags = O_CLOEXEC | O_RDWR;
+            if (xioctl(mFd, VIDIOC_EXPBUF, &expbuf) == 0) {
+                mBuffers[i].fds.push_back(expbuf.fd);
+            } else {
+                ALOGW("%s: VIDIOC_EXPBUF(%u, plane %d) failed: %s", __func__, i, p,
+                      strerror(errno));
+                mBuffers[i].fds.push_back(-1);
+            }
         }
     }
 
@@ -217,14 +233,88 @@ bool RkispCapture::requestBuffers(const int count) {
     return true;
 }
 
-bool RkispCapture::start() {
-    if (mFd < 0 || mBuffers.empty()) {
+bool RkispCapture::requestBuffersDmabuf(const int count) {
+    if (mFd < 0) {
         return false;
     }
+    struct v4l2_requestbuffers req {};
+    req.count = count;
+    req.type = mMplane ? V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE : V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    req.memory = V4L2_MEMORY_DMABUF;
+    if (xioctl(mFd, VIDIOC_REQBUFS, &req) < 0) {
+        ALOGE("%s: REQBUFS(DMABUF) failed: %s", __func__, strerror(errno));
+        return false;
+    }
+    if (req.count < 2) {
+        ALOGE("%s: too few buffers: %u", __func__, req.count);
+        return false;
+    }
+    mDmabufMode = true;
+    mSlotFds.assign(req.count, -1);
+    mSlotLengths.assign(req.count, 0);
+    mSlotUvOffsets.assign(req.count, 0);
+    mSlotBusy.assign(req.count, false);
+    ALOGI("%s: %u dmabuf slots", __func__, req.count);
+    return true;
+}
 
-    for (size_t i = 0; i < mBuffers.size(); ++i) {
-        if (!queueFrame(static_cast<int>(i))) {
+int RkispCapture::acquireSlot() {
+    if (!mDmabufMode) {
+        return -1;
+    }
+    for (int i = 0; i < static_cast<int>(mSlotBusy.size()); ++i) {
+        if (!mSlotBusy[i]) {
+            mSlotBusy[i] = true;
+            return i;
+        }
+    }
+    return -1;
+}
+
+bool RkispCapture::queueDmabuf(const int index, const int fd, const size_t length,
+                               const size_t dataOffset) {
+    if (mFd < 0 || !mDmabufMode || index < 0 ||
+        index >= static_cast<int>(mSlotFds.size())) {
+        return false;
+    }
+    struct v4l2_buffer buf {};
+    struct v4l2_plane planes[VIDEO_MAX_PLANES] {};
+    buf.type = mMplane ? V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE : V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    buf.memory = V4L2_MEMORY_DMABUF;
+    buf.index = index;
+    if (mMplane) {
+        buf.length = 1;
+        buf.m.planes = planes;
+        planes[0].length = length;
+        planes[0].m.fd = fd;
+        planes[0].data_offset = dataOffset;
+    } else {
+        buf.length = length;
+        buf.m.fd = fd;
+    }
+    if (xioctl(mFd, VIDIOC_QBUF, &buf) < 0) {
+        ALOGE("%s: QBUF index=%d fd=%d failed: %s", __func__, index, fd, strerror(errno));
+        mSlotBusy[index] = false;
+        return false;
+    }
+    mSlotFds[index] = fd;
+    mSlotLengths[index] = length;
+    mSlotUvOffsets[index] = dataOffset;
+    return true;
+}
+
+bool RkispCapture::start() {
+    if (mFd < 0) {
+        return false;
+    }
+    if (!mDmabufMode) {
+        if (mBuffers.empty()) {
             return false;
+        }
+        for (size_t i = 0; i < mBuffers.size(); ++i) {
+            if (!queueFrame(static_cast<int>(i))) {
+                return false;
+            }
         }
     }
 
@@ -265,7 +355,7 @@ void RkispCapture::close() {
     struct v4l2_requestbuffers req {};
     req.count = 0;
     req.type = mMplane ? V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE : V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    req.memory = V4L2_MEMORY_MMAP;
+    req.memory = mDmabufMode ? V4L2_MEMORY_DMABUF : V4L2_MEMORY_MMAP;
     if (xioctl(mFd, VIDIOC_REQBUFS, &req) < 0) {
         ALOGW("%s: release buffers failed: %s", __func__, strerror(errno));
     }
@@ -277,6 +367,11 @@ void RkispCapture::close() {
     mStride = 0;
     mUvStride = 0;
     mNumPlanes = 0;
+    mDmabufMode = false;
+    mSlotFds.clear();
+    mSlotLengths.clear();
+    mSlotUvOffsets.clear();
+    mSlotBusy.clear();
 }
 
 void RkispCapture::unmapBuffers() {
@@ -284,6 +379,11 @@ void RkispCapture::unmapBuffers() {
         for (size_t p = 0; p < b.planes.size(); ++p) {
             if (b.planes[p] != nullptr) {
                 munmap(b.planes[p], b.lengths[p]);
+            }
+        }
+        for (const int fd : b.fds) {
+            if (fd >= 0) {
+                ::close(fd);
             }
         }
     }
@@ -326,7 +426,7 @@ bool RkispCapture::dequeueRaw(const int timeoutMs, RkispFrame *frame) {
     struct v4l2_buffer buf {};
     struct v4l2_plane planes[VIDEO_MAX_PLANES] {};
     buf.type = mMplane ? V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE : V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    buf.memory = V4L2_MEMORY_MMAP;
+    buf.memory = mDmabufMode ? V4L2_MEMORY_DMABUF : V4L2_MEMORY_MMAP;
     if (mMplane) {
         buf.length = mNumPlanes;
         buf.m.planes = planes;
@@ -335,29 +435,51 @@ bool RkispCapture::dequeueRaw(const int timeoutMs, RkispFrame *frame) {
     if (xioctl(mFd, VIDIOC_DQBUF, &buf) < 0) {
         return false;
     }
-    if (buf.index >= mBuffers.size()) {
-        ALOGE("%s: invalid buffer index %u", __func__, buf.index);
-        return false;
-    }
-
-    const MappedBuffer &b = mBuffers[buf.index];
-    frame->index = static_cast<int>(buf.index);
-    frame->data = static_cast<const uint8_t *>(b.planes[0]);
-    frame->length = b.lengths[0];
-    frame->width = mWidth;
-    frame->height = mHeight;
-    frame->stride = mStride;
-
-    if (mNumPlanes > 1 && b.planes.size() > 1) {
-        frame->uv = static_cast<const uint8_t *>(b.planes[1]);
-        frame->uvLength = b.lengths[1];
-        frame->uvStride = mUvStride;
-    } else {
-        frame->uv = frame->data + static_cast<size_t>(mStride) * mHeight;
-        frame->uvLength = frame->length > static_cast<size_t>(mStride) * mHeight
-                                  ? frame->length - static_cast<size_t>(mStride) * mHeight
-                                  : 0;
+    if (mDmabufMode) {
+        if (buf.index >= mSlotBusy.size()) {
+            ALOGE("%s: invalid dmabuf index %u", __func__, buf.index);
+            return false;
+        }
+        const int index = static_cast<int>(buf.index);
+        frame->index = index;
+        frame->data = nullptr;
+        frame->uv = nullptr;
+        frame->length = mSlotLengths[index];
+        frame->uvLength = 0;
+        frame->width = mWidth;
+        frame->height = mHeight;
+        frame->stride = mStride;
         frame->uvStride = mStride;
+        frame->dmabufFd = mSlotFds[index];
+        frame->uvOffset = mSlotUvOffsets[index];
+        mSlotBusy[index] = false;
+    } else {
+        if (buf.index >= mBuffers.size()) {
+            ALOGE("%s: invalid buffer index %u", __func__, buf.index);
+            return false;
+        }
+
+        const MappedBuffer &b = mBuffers[buf.index];
+        frame->index = static_cast<int>(buf.index);
+        frame->data = static_cast<const uint8_t *>(b.planes[0]);
+        frame->length = b.lengths[0];
+        frame->width = mWidth;
+        frame->height = mHeight;
+        frame->stride = mStride;
+        frame->dmabufFd = b.fds.empty() ? -1 : b.fds[0];
+
+        if (mNumPlanes > 1 && b.planes.size() > 1) {
+            frame->uv = static_cast<const uint8_t *>(b.planes[1]);
+            frame->uvLength = b.lengths[1];
+            frame->uvStride = mUvStride;
+        } else {
+            frame->uv = frame->data + static_cast<size_t>(mStride) * mHeight;
+            frame->uvLength = frame->length > static_cast<size_t>(mStride) * mHeight
+                                      ? frame->length - static_cast<size_t>(mStride) * mHeight
+                                      : 0;
+            frame->uvStride = mStride;
+        }
+        frame->uvOffset = static_cast<size_t>(mStride) * mHeight;
     }
 
     if (buf.timestamp.tv_sec != 0 || buf.timestamp.tv_usec != 0) {
@@ -370,6 +492,9 @@ bool RkispCapture::dequeueRaw(const int timeoutMs, RkispFrame *frame) {
 }
 
 bool RkispCapture::queueFrame(const int index) {
+    if (mDmabufMode) {
+        return true;  // DMABUF 模式由 HAL 重新以新 fd 入队，这里无需归还。
+    }
     if (mFd < 0 || index < 0 || index >= static_cast<int>(mBuffers.size())) {
         return false;
     }

@@ -18,10 +18,12 @@
 
 #include <algorithm>
 #include <chrono>
+#include <deque>
 #include <inttypes.h>
 
 #include <log/log.h>
 #include <system/camera_metadata.h>
+#include <system/graphics.h>
 
 #include <aidl/android/hardware/camera/device/ErrorCode.h>
 #include <aidl/android/hardware/camera/device/ErrorMsg.h>
@@ -121,10 +123,53 @@ ndk::ScopedAStatus CameraDeviceSession::configureStreams(const StreamConfigurati
     }
 
     mBufferCache.clear();
-    if (!mCamera.configure(targets)) {
+    int64_t maxArea = 0;
+    for (const auto &stream : cfg.streams) {
+        if (static_cast<int>(stream.format) == HAL_PIXEL_FORMAT_BLOB) {
+            continue;
+        }
+        const int64_t area = static_cast<int64_t>(stream.width) * stream.height;
+        if (area > maxArea) {
+            maxArea = area;
+        }
+    }
+    // A 的 direct 流选择：
+    // 1) 只要存在显式 YUV 同尺寸流（录像编码流），就选它；没有则选同尺寸非 BLOB 流（预览）。
+    // 2) 会话内流变化时只在原有配置上就地切换 direct id，不 STREAMOFF，避免 rkaiq
+    //    server 丢掉 STREAM_START 事件后不再出帧。
+    // 这样录像时 ISP 直接写编码 buffer，预览从该 buffer 拷贝/缩放。
+    int32_t directStreamId = -1;
+    for (const auto &stream : cfg.streams) {
+        if (static_cast<int>(stream.format) == HAL_PIXEL_FORMAT_BLOB) {
+            continue;
+        }
+        if (static_cast<int64_t>(stream.width) * stream.height != maxArea) {
+            continue;
+        }
+        if (static_cast<int>(stream.format) ==
+            static_cast<int>(PixelFormat::IMPLEMENTATION_DEFINED)) {
+            continue;
+        }
+        directStreamId = stream.id;
+        break;
+    }
+    if (directStreamId < 0) {
+        for (const auto &stream : cfg.streams) {
+            if (static_cast<int>(stream.format) == HAL_PIXEL_FORMAT_BLOB) {
+                continue;
+            }
+            if (static_cast<int64_t>(stream.width) * stream.height != maxArea) {
+                continue;
+            }
+            directStreamId = stream.id;
+            break;
+        }
+    }
+    if (!mCamera.configure(targets, directStreamId)) {
         ALOGE("%s: failed to configure rkisp", __func__);
         return serviceStatus(Status::INTERNAL_ERROR);
     }
+    mCaptureSize = {mCamera.width(), mCamera.height()};
 
     const uint64_t extraUsage = static_cast<uint64_t>(BufferUsage::CAMERA_OUTPUT) |
                                 static_cast<uint64_t>(BufferUsage::CPU_WRITE_OFTEN);
@@ -158,10 +203,14 @@ ndk::ScopedAStatus CameraDeviceSession::constructDefaultRequestSettings(
     if (metadata == nullptr || mDevice == nullptr) {
         return serviceStatus(Status::ILLEGAL_ARGUMENT);
     }
-    *metadata = mDevice->constructDefaultRequestSettingsImpl(tpl);
+    *metadata = mDevice->constructDefaultRequestSettingsImpl(tpl, mCaptureSize);
     if (metadata->metadata.empty()) {
         return serviceStatus(Status::INTERNAL_ERROR);
     }
+    const bool is1080p = (mCaptureSize.width == 1920 && mCaptureSize.height == 1080);
+    const int32_t fps = (tpl == RequestTemplate::VIDEO_RECORD || is1080p) ? 30 : 15;
+    ALOGI("%s: tpl=%d capture=%dx%d fps=%d", __func__, static_cast<int>(tpl),
+          mCaptureSize.width, mCaptureSize.height, fps);
     return ndk::ScopedAStatus::ok();
 }
 
@@ -264,21 +313,119 @@ Status CameraDeviceSession::processOneRequest(const CaptureRequest &request) {
 }
 
 void CameraDeviceSession::captureThreadLoop() {
-    while (true) {
-        std::optional<PendingRequest> maybe = mRequests.get();
-        if (!maybe.has_value()) {
-            break;
+    // DMABUF 直写时 ISP 流水线需要至少 3 个在飞 buffer 才能跑满 30fps；
+    // MMAP 模式驱动自带 4 个预排队 buffer，保持单请求串行即可。
+    static constexpr size_t kDirectPipelineDepth = 3;
+    struct ReadyRequest {
+        PendingRequest request;
+        CachedStreamBuffer *direct = nullptr;
+        bool directQueued = false;
+    };
+    std::deque<ReadyRequest> ready;
+
+    const auto queueDirectIfNeeded = [this](ReadyRequest *slot) -> bool {
+        if (!mCamera.isDmabufMode()) {
+            return true;
         }
-        PendingRequest &request = maybe.value();
+        CachedStreamBuffer *direct = nullptr;
+        for (CachedStreamBuffer *csb : slot->request.buffers) {
+            if (csb != nullptr && csb->getStreamId() == mCamera.directStreamId()) {
+                direct = csb;
+                break;
+            }
+        }
+        if (direct == nullptr) {
+            ALOGE("%s: no direct buffer in request (frame=%d)", __func__,
+                  slot->request.frameNumber);
+            notifyError(slot->request.frameNumber, -1, ErrorCode::ERROR_REQUEST);
+            disposeRequest(slot->request);
+            return false;
+        }
+        if (!mCamera.queueDirect(direct)) {
+            ALOGE("%s: queueDirect failed (frame=%d)", __func__, slot->request.frameNumber);
+            notifyError(slot->request.frameNumber, direct->getStreamId(),
+                        ErrorCode::ERROR_BUFFER);
+            disposeRequest(slot->request);
+            return false;
+        }
+        slot->direct = direct;
+        slot->directQueued = true;
+        return true;
+    };
+    const auto pushPending = [&](PendingRequest &&pending) {
         if (mFlushing) {
-            disposeRequest(request);
+            disposeRequest(pending);
+            return;
+        }
+        ReadyRequest slot;
+        slot.request = std::move(pending);
+        if (queueDirectIfNeeded(&slot)) {
+            ready.push_back(std::move(slot));
+        }
+    };
+
+    while (true) {
+        if (ready.empty()) {
+            std::optional<PendingRequest> first = mRequests.get();
+            if (!first.has_value()) {
+                break;
+            }
+            pushPending(std::move(*first));
+            if (ready.empty()) {
+                continue;
+            }
+        }
+        const size_t depth = mCamera.isDmabufMode() ? kDirectPipelineDepth : 1;
+        while (ready.size() < depth) {
+            std::optional<PendingRequest> next = mRequests.tryGet();
+            if (!next.has_value()) {
+                break;
+            }
+            pushPending(std::move(*next));
+        }
+        ReadyRequest slot = std::move(ready.front());
+        ready.pop_front();
+        if (mFlushing && !slot.directQueued) {
+            disposeRequest(slot.request);
         } else {
-            captureOne(request);
+            // 已经排入 ISP 的 direct buffer 必须等该帧出完再归还，避免 framework 提前复用。
+            captureOne(slot.request, slot.direct, slot.directQueued);
+        }
+    }
+    while (!ready.empty()) {
+        ReadyRequest slot = std::move(ready.front());
+        ready.pop_front();
+        if (slot.directQueued) {
+            captureOne(slot.request, slot.direct, true);
+        } else {
+            disposeRequest(slot.request);
         }
     }
 }
 
-void CameraDeviceSession::captureOne(PendingRequest &request) {
+void CameraDeviceSession::captureOne(PendingRequest &request, CachedStreamBuffer *direct,
+                                     const bool directQueued) {
+    if (mCamera.isDmabufMode() && !directQueued) {
+        for (CachedStreamBuffer *csb : request.buffers) {
+            if (csb != nullptr && csb->getStreamId() == mCamera.directStreamId()) {
+                direct = csb;
+                break;
+            }
+        }
+        if (direct == nullptr) {
+            ALOGE("%s: no direct buffer in request (frame=%d)", __func__, request.frameNumber);
+            notifyError(request.frameNumber, -1, ErrorCode::ERROR_REQUEST);
+            disposeRequest(request);
+            return;
+        }
+        if (!mCamera.queueDirect(direct)) {
+            ALOGE("%s: queueDirect failed (frame=%d)", __func__, request.frameNumber);
+            notifyError(request.frameNumber, direct->getStreamId(), ErrorCode::ERROR_BUFFER);
+            disposeRequest(request);
+            return;
+        }
+    }
+
     RkispFrame frame;
     if (!mCamera.waitFrame(&frame)) {
         ALOGE("%s: waitFrame failed (frame=%d)", __func__, request.frameNumber);
@@ -287,15 +434,34 @@ void CameraDeviceSession::captureOne(PendingRequest &request) {
         return;
     }
 
+    bool mapped = false;
+    bool needCpu = false;
+    for (CachedStreamBuffer *csb : request.buffers) {
+        if (mCamera.needsCpu(csb, direct)) {
+            needCpu = true;
+            break;
+        }
+    }
+    if (needCpu && frame.data == nullptr && direct != nullptr) {
+        mapped = mCamera.mapDirectFrame(direct, &frame);
+    }
+
     std::vector<StreamBuffer> outputBuffers;
     outputBuffers.reserve(request.buffers.size());
     bool allOk = true;
     for (CachedStreamBuffer *csb : request.buffers) {
-        const bool ok = (csb != nullptr) && mCamera.fill(csb, frame);
+        bool ok = false;
+        if (csb != nullptr) {
+            // A 路径的 direct buffer 已由 ISP 直接写入，其余流由 RGA 或 CPU 填充。
+            ok = (csb == direct) ? mCamera.finishDirect(csb) : mCamera.fill(csb, frame);
+        }
         allOk = allOk && ok;
         if (csb != nullptr) {
             outputBuffers.push_back(csb->finish(ok));
         }
+    }
+    if (mapped) {
+        mCamera.unmapDirectFrame();
     }
     mCamera.releaseFrame(frame.index);
 
@@ -377,8 +543,8 @@ CameraMetadata CameraDeviceSession::buildResultMetadata(const CameraMetadata &se
                                                         const int64_t timestampNs) {
     CameraMetadataMap m = parseCameraMetadataMap(settings);
     if (m.empty() && mDevice != nullptr) {
-        m = parseCameraMetadataMap(
-                mDevice->constructDefaultRequestSettingsImpl(RequestTemplate::PREVIEW));
+        m = parseCameraMetadataMap(mDevice->constructDefaultRequestSettingsImpl(
+                RequestTemplate::PREVIEW, mCaptureSize));
     }
 
     m[ANDROID_SENSOR_TIMESTAMP] = int64_t(timestampNs);

@@ -534,6 +534,22 @@ void rkisp_cl_deinit(void* cl_ctx) {
     }
 }
 
+int rkisp_cl_set_frame_rate(void* cl_ctx, int fps) {
+    AiqCameraHalAdapter * gAiqCameraHalAdapter = AIQ_CONTEXT_CAST (cl_ctx);
+    rk_aiq_sys_ctx_t *aiq_ctx = gAiqCameraHalAdapter->get_aiq_ctx();
+    frameRateInfo_t info;
+
+    info.mode = OP_MANUAL;
+    info.fps = fps;
+    XCamReturn ret = rk_aiq_uapi_setFrameRate(aiq_ctx, info);
+    if (ret != XCAM_RETURN_NO_ERROR) {
+        LOGE("@%s(%d): failed to set frame rate %d!", __FUNCTION__, __LINE__, fps);
+        return -EAGAIN;
+    }
+    LOGD("@%s(%d): fixed fps %d", __FUNCTION__, __LINE__, fps);
+    return 0;
+}
+
 int rkisp_cl_get_wbgain(void* cl_ctx, struct rkisp_cl_prepare_params_s *params) {
     AiqCameraHalAdapter * gAiqCameraHalAdapter = AIQ_CONTEXT_CAST (cl_ctx);
     rk_aiq_sys_ctx_t *aiq_ctx = gAiqCameraHalAdapter->get_aiq_ctx();

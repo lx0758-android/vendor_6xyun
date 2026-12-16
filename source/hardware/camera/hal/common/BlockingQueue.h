@@ -54,6 +54,17 @@ struct BlockingQueue {
         }
     }
 
+    // 非阻塞取一个元素；队列为空或已取消时返回 nullopt。
+    std::optional<T> tryGet() {
+        std::lock_guard<std::mutex> lock(mMutex);
+        if (mQueue.empty()) {
+            return std::nullopt;
+        }
+        T x = std::move(mQueue.front());
+        mQueue.pop_front();
+        return x;
+    }
+
     void cancel() {
         std::lock_guard<std::mutex> lock(mMutex);
         mCancelled = true;

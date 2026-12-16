@@ -1,0 +1,45 @@
+From: 6xyun <6xyun@localhost>
+Subject: [PATCH] v4l2-codec2: log dmabuf QBUF failure details
+
+录像偶发失败时 V4L2Device 只打印 "VIDIOC_QBUF failed"，无法判断是
+dmabuf 长度/偏移校验还是映射失败。补充 errno 与各 plane 参数日志，
+以及 V4L2Encoder 失败时的输入布局信息，便于定位间歇性问题。
+
+---
+--- a/v4l2/V4L2Device.cpp
++++ b/v4l2/V4L2Device.cpp
+@@ -942,7 +942,14 @@
+ 
+     int ret = mDevice->ioctl(VIDIOC_QBUF, v4l2Buffer);
+     if (ret) {
+-        ALOGEQ("VIDIOC_QBUF failed");
++        ALOGEQ("VIDIOC_QBUF failed: %s (%d)", strerror(errno), errno);
++        if (V4L2_TYPE_IS_MULTIPLANAR(v4l2Buffer->type)) {
++            for (size_t i = 0; i < v4l2Buffer->length; ++i) {
++                const struct v4l2_plane& plane = v4l2Buffer->m.planes[i];
++                ALOGE("  plane[%zu]: fd=%d length=%u bytesused=%u data_offset=%u", i,
++                      plane.m.fd, plane.length, plane.bytesused, plane.data_offset);
++            }
++        }
+         return false;
+     }
+ 
+--- a/v4l2/V4L2Encoder.cpp
++++ b/v4l2/V4L2Encoder.cpp
+@@ -968,7 +968,15 @@
+     }
+ 
+     if (!std::move(*buffer).queueDMABuf(fds)) {
+-        ALOGE("Failed to queue input buffer using QueueDMABuf");
++        ALOGE("Failed to queue input buffer using QueueDMABuf: format=%d multi=%d fds=%zu "
++              "layoutPlanes=%zu framePlanes=%zu",
++              static_cast<int>(format), mInputLayout->mMultiPlanar, fds.size(),
++              mInputLayout->mPlanes.size(), planes.size());
++        for (size_t i = 0; i < planes.size() && i < mInputLayout->mPlanes.size(); ++i) {
++            ALOGE("  plane[%zu]: frameOffset=%zu frameStride=%u layoutSize=%zu layoutStride=%u",
++                  i, planes[i].mOffset, planes[i].mStride, mInputLayout->mPlanes[i].mSize,
++                  mInputLayout->mPlanes[i].mStride);
++        }
+         onError();
+         return false;
+     }

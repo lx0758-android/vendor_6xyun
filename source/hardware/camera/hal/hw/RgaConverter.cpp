@@ -22,7 +22,6 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/ioctl.h>
-#include <sys/mman.h>
 #include <unistd.h>
 
 #include <linux/videodev2.h>
@@ -37,7 +36,7 @@ namespace camera {
 namespace {
 
 constexpr const char *kDevicePath = "/dev/video0";
-constexpr int kBufferCount = 2;
+constexpr int kBufferCount = 3;
 
 int xioctl(int fd, unsigned long request, void *arg) {
     int r;
@@ -47,46 +46,40 @@ int xioctl(int fd, unsigned long request, void *arg) {
     return r;
 }
 
-void copyNv12(const uint8_t *srcY, int srcStride, const uint8_t *srcUv, int srcUvStride,
-              uint8_t *dst, int dstStride, int width, int height) {
-    for (int row = 0; row < height; ++row) {
-        memcpy(dst + static_cast<size_t>(row) * dstStride,
-               srcY + static_cast<size_t>(row) * srcStride, width);
-    }
-    uint8_t *dstUv = dst + static_cast<size_t>(dstStride) * height;
-    for (int row = 0; row < height / 2; ++row) {
-        memcpy(dstUv + static_cast<size_t>(row) * dstStride,
-               srcUv + static_cast<size_t>(row) * srcUvStride, width);
-    }
-}
-
 constexpr unsigned int kOutputType = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
 constexpr unsigned int kCaptureType = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
 
 }  // namespace
 
-bool RgaConverter::configure(const int srcWidth, const int srcHeight, const int dstWidth,
-                             const int dstHeight) {
+bool RgaConverter::configure(const int srcWidth, const int srcHeight, const int srcBufferHeight,
+                             const int cropX, const int cropY, const int cropWidth,
+                             const int cropHeight, const int dstWidth, const int dstVisibleHeight,
+                             const int dstBufferHeight) {
     close();
 
+    mSrcHeight = srcHeight;
+    mSrcBufferHeight = srcBufferHeight;
+    mDstVisibleHeight = dstVisibleHeight;
+    mDstBufferHeight = dstBufferHeight;
     if (!openDevice()) {
         return false;
     }
-    if (!setFormats(srcWidth, srcHeight, dstWidth, dstHeight)) {
+    if (!setFormats(srcWidth, srcBufferHeight, dstWidth, dstBufferHeight)) {
         close();
         return false;
     }
-    if (!requestAndMap(kOutputType, kBufferCount, &mOutputBuffers) ||
-        !requestAndMap(kCaptureType, kBufferCount, &mCaptureBuffers)) {
+    if (!setCrop(cropX, cropY, cropWidth, cropHeight)) {
         close();
         return false;
     }
-
-    for (int i = 0; i < static_cast<int>(mCaptureBuffers.size()); ++i) {
-        if (!queue(kCaptureType, i, mCaptureBuffers[i].length)) {
-            close();
-            return false;
-        }
+    if (!setCompose(dstWidth, dstVisibleHeight)) {
+        close();
+        return false;
+    }
+    if (!requestDmabuf(kOutputType, kBufferCount) ||
+        !requestDmabuf(kCaptureType, kBufferCount)) {
+        close();
+        return false;
     }
 
     unsigned int type = kOutputType;
@@ -103,10 +96,12 @@ bool RgaConverter::configure(const int srcWidth, const int srcHeight, const int 
     }
 
     mStreaming = true;
-    mCaptureIndex = -1;
-    mOutputBusy.assign(mOutputBuffers.size(), false);
-    ALOGI("%s: %dx%d -> %dx%d (stride %d -> %d)", __func__, mSrcWidth, mSrcHeight, mDstWidth,
-          mDstHeight, mSrcStride, mDstStride);
+    mOutputBusy.assign(mOutputCount, false);
+    mCaptureBusy.assign(mCaptureCount, false);
+    ALOGI("%s: %dx%d(buffer %dx%d) crop(%d,%d %dx%d) -> %dx%d (buffer %dx%d, stride %d -> %d, dmabuf)",
+          __func__, mSrcWidth, mSrcHeight, mSrcWidth, mSrcBufferHeight, cropX, cropY,
+          cropWidth, cropHeight, mDstWidth, mDstVisibleHeight, mDstWidth, mDstBufferHeight,
+          mSrcStride, mDstStride);
     return true;
 }
 
@@ -131,7 +126,7 @@ bool RgaConverter::openDevice() {
 }
 
 bool RgaConverter::setFormats(const int srcWidth, const int srcHeight, const int dstWidth,
-                              const int dstHeight) {
+                              const int dstBufferHeight) {
     struct v4l2_format fmt {};
     fmt.type = kOutputType;
     fmt.fmt.pix_mp.width = srcWidth;
@@ -149,18 +144,18 @@ bool RgaConverter::setFormats(const int srcWidth, const int srcHeight, const int
         return false;
     }
     mSrcWidth = fmt.fmt.pix_mp.width;
-    mSrcHeight = fmt.fmt.pix_mp.height;
+    mSrcBufferHeight = fmt.fmt.pix_mp.height;
     mSrcStride = fmt.fmt.pix_mp.plane_fmt[0].bytesperline;
 
     fmt = {};
     fmt.type = kCaptureType;
     fmt.fmt.pix_mp.width = dstWidth;
-    fmt.fmt.pix_mp.height = dstHeight;
+    fmt.fmt.pix_mp.height = dstBufferHeight;
     fmt.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12;
     fmt.fmt.pix_mp.field = V4L2_FIELD_NONE;
     fmt.fmt.pix_mp.num_planes = 1;
     if (xioctl(mFd, VIDIOC_S_FMT, &fmt) < 0) {
-        ALOGE("%s: S_FMT capture %dx%d failed: %s", __func__, dstWidth, dstHeight,
+        ALOGE("%s: S_FMT capture %dx%d failed: %s", __func__, dstWidth, dstBufferHeight,
               strerror(errno));
         return false;
     }
@@ -169,13 +164,15 @@ bool RgaConverter::setFormats(const int srcWidth, const int srcHeight, const int
         return false;
     }
     mDstWidth = fmt.fmt.pix_mp.width;
-    mDstHeight = fmt.fmt.pix_mp.height;
+    mDstBufferHeight = fmt.fmt.pix_mp.height;
     mDstStride = fmt.fmt.pix_mp.plane_fmt[0].bytesperline;
 
-    if (mSrcWidth != srcWidth || mSrcHeight != srcHeight || mDstWidth != dstWidth ||
-        mDstHeight != dstHeight) {
-        ALOGE("%s: driver adjusted format %dx%d -> %dx%d", __func__, mSrcWidth, mSrcHeight,
-              mDstWidth, mDstHeight);
+    if (mSrcWidth != srcWidth || mSrcBufferHeight != srcHeight || mDstWidth != dstWidth ||
+        mDstBufferHeight != dstBufferHeight) {
+        ALOGE("%s: driver adjusted format %dx%d -> %dx%d", __func__, mSrcWidth,
+              mSrcBufferHeight, mDstWidth, mDstBufferHeight);
+        ALOGE("%s: requested %dx%d -> %dx%d", __func__, srcWidth, srcHeight, dstWidth,
+              dstBufferHeight);
         return false;
     }
     if (mSrcStride <= 0) {
@@ -187,60 +184,75 @@ bool RgaConverter::setFormats(const int srcWidth, const int srcHeight, const int
     return true;
 }
 
-bool RgaConverter::requestAndMap(const unsigned int type, const int count,
-                                 std::vector<MappedBuffer> *buffers) {
+bool RgaConverter::setCrop(const int cropX, const int cropY, const int cropWidth,
+                           const int cropHeight) {
+    struct v4l2_selection sel {};
+    sel.type = kOutputType;
+    sel.target = V4L2_SEL_TGT_CROP;
+    sel.r.left = cropX;
+    sel.r.top = cropY;
+    sel.r.width = cropWidth;
+    sel.r.height = cropHeight;
+    if (xioctl(mFd, VIDIOC_S_SELECTION, &sel) < 0) {
+        ALOGE("%s: S_SELECTION crop(%d,%d %dx%d) failed: %s", __func__, cropX, cropY,
+              cropWidth, cropHeight, strerror(errno));
+        return false;
+    }
+    return true;
+}
+
+bool RgaConverter::setCompose(const int dstWidth, const int dstVisibleHeight) {
+    struct v4l2_selection sel {};
+    sel.type = kCaptureType;
+    sel.target = V4L2_SEL_TGT_COMPOSE;
+    sel.r.left = 0;
+    sel.r.top = 0;
+    sel.r.width = dstWidth;
+    sel.r.height = dstVisibleHeight;
+    if (xioctl(mFd, VIDIOC_S_SELECTION, &sel) < 0) {
+        ALOGE("%s: S_SELECTION compose(%dx%d) failed: %s", __func__, dstWidth,
+              dstVisibleHeight, strerror(errno));
+        return false;
+    }
+    return true;
+}
+
+bool RgaConverter::requestDmabuf(const unsigned int type, const int count) {
     struct v4l2_requestbuffers req {};
     req.count = count;
     req.type = type;
-    req.memory = V4L2_MEMORY_MMAP;
+    req.memory = V4L2_MEMORY_DMABUF;
     if (xioctl(mFd, VIDIOC_REQBUFS, &req) < 0) {
-        ALOGE("%s: REQBUFS type=%u failed: %s", __func__, type, strerror(errno));
+        ALOGE("%s: REQBUFS type=%u(DMABUF) failed: %s", __func__, type, strerror(errno));
         return false;
     }
     if (req.count < 2) {
         ALOGE("%s: too few buffers for type=%u: %u", __func__, type, req.count);
         return false;
     }
-
-    buffers->assign(req.count, {});
-    for (uint32_t i = 0; i < req.count; ++i) {
-        struct v4l2_buffer buf {};
-        struct v4l2_plane planes[VIDEO_MAX_PLANES] {};
-        buf.type = type;
-        buf.memory = V4L2_MEMORY_MMAP;
-        buf.index = i;
-        buf.length = 1;
-        buf.m.planes = planes;
-        if (xioctl(mFd, VIDIOC_QUERYBUF, &buf) < 0) {
-            ALOGE("%s: QUERYBUF type=%u index=%u failed: %s", __func__, type, i,
-                  strerror(errno));
-            return false;
-        }
-        const size_t length = planes[0].length;
-        void *addr = mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_SHARED, mFd,
-                          planes[0].m.mem_offset);
-        if (addr == MAP_FAILED) {
-            ALOGE("%s: mmap type=%u index=%u failed: %s", __func__, type, i, strerror(errno));
-            return false;
-        }
-        (*buffers)[i].addr = addr;
-        (*buffers)[i].length = length;
+    if (type == kOutputType) {
+        mOutputCount = static_cast<int>(req.count);
+    } else {
+        mCaptureCount = static_cast<int>(req.count);
     }
     return true;
 }
 
-bool RgaConverter::queue(const unsigned int type, const int index, const size_t length) {
+bool RgaConverter::queueDmabuf(const unsigned int type, const int index, const int fd,
+                               const size_t length, const size_t dataOffset) {
     struct v4l2_buffer buf {};
     struct v4l2_plane planes[VIDEO_MAX_PLANES] {};
     buf.type = type;
-    buf.memory = V4L2_MEMORY_MMAP;
+    buf.memory = V4L2_MEMORY_DMABUF;
     buf.index = index;
     buf.length = 1;
     buf.m.planes = planes;
     planes[0].length = length;
-    planes[0].bytesused = (type == kOutputType) ? length : 0;
+    planes[0].m.fd = fd;
+    planes[0].data_offset = dataOffset;
     if (xioctl(mFd, VIDIOC_QBUF, &buf) < 0) {
-        ALOGE("%s: QBUF type=%u index=%d failed: %s", __func__, type, index, strerror(errno));
+        ALOGE("%s: QBUF type=%u index=%d fd=%d failed: %s", __func__, type, index, fd,
+              strerror(errno));
         return false;
     }
     return true;
@@ -259,7 +271,7 @@ bool RgaConverter::dequeue(const unsigned int type, int *index, const int timeou
         struct v4l2_buffer buf {};
         struct v4l2_plane planes[VIDEO_MAX_PLANES] {};
         buf.type = type;
-        buf.memory = V4L2_MEMORY_MMAP;
+        buf.memory = V4L2_MEMORY_DMABUF;
         buf.length = 1;
         buf.m.planes = planes;
         if (xioctl(mFd, VIDIOC_DQBUF, &buf) == 0) {
@@ -269,81 +281,15 @@ bool RgaConverter::dequeue(const unsigned int type, int *index, const int timeou
         if (errno != EAGAIN) {
             return false;
         }
-        // poll 事件可能属于另一个队列，继续等。
     }
     return false;
-}
-
-bool RgaConverter::scale(const RkispFrame &src, Frame *out) {
-    if (!mStreaming || mCaptureIndex >= 0 || src.data == nullptr || src.uv == nullptr) {
-        return false;
-    }
-    if (mOutputBuffers.empty() || mCaptureBuffers.empty()) {
-        return false;
-    }
-
-    drainOutputs();
-    int outputIndex = -1;
-    for (int i = 0; i < static_cast<int>(mOutputBusy.size()); ++i) {
-        if (!mOutputBusy[i]) {
-            outputIndex = i;
-            break;
-        }
-    }
-    if (outputIndex < 0) {
-        ALOGE("%s: no free output buffer", __func__);
-        return false;
-    }
-
-    MappedBuffer &output = mOutputBuffers[outputIndex];
-    const size_t required = static_cast<size_t>(mSrcStride) * mSrcHeight * 3 / 2;
-    if (required > output.length) {
-        ALOGE("%s: output buffer too small (%zu > %zu)", __func__, required, output.length);
-        return false;
-    }
-
-    copyNv12(src.data, src.stride, src.uv, src.uvStride, static_cast<uint8_t *>(output.addr),
-             mSrcStride, mSrcWidth, mSrcHeight);
-
-    if (!queue(kOutputType, outputIndex, output.length)) {
-        return false;
-    }
-    mOutputBusy[outputIndex] = true;
-
-    int index = -1;
-    if (!dequeue(kCaptureType, &index, 300)) {
-        drainOutputs();
-        ALOGE("%s: capture timeout", __func__);
-        return false;
-    }
-    mCaptureIndex = index;
-
-    const MappedBuffer &capture = mCaptureBuffers[mCaptureIndex];
-    out->data = static_cast<const uint8_t *>(capture.addr);
-    out->length = capture.length;
-    out->width = mDstWidth;
-    out->height = mDstHeight;
-    out->stride = mDstStride;
-    out->uv = out->data + static_cast<size_t>(mDstStride) * mDstHeight;
-    out->uvStride = mDstStride;
-    return true;
-}
-
-void RgaConverter::release() {
-    if (mCaptureIndex >= 0) {
-        const size_t size = static_cast<size_t>(mDstStride) * mDstHeight * 3 / 2;
-        const size_t length = mCaptureBuffers[mCaptureIndex].length;
-        queue(kCaptureType, mCaptureIndex, length > size ? length : size);
-        mCaptureIndex = -1;
-    }
-    drainOutputs();
 }
 
 bool RgaConverter::dequeueNow(const unsigned int type, int *index) {
     struct v4l2_buffer buf {};
     struct v4l2_plane planes[VIDEO_MAX_PLANES] {};
     buf.type = type;
-    buf.memory = V4L2_MEMORY_MMAP;
+    buf.memory = V4L2_MEMORY_DMABUF;
     buf.length = 1;
     buf.m.planes = planes;
     if (xioctl(mFd, VIDIOC_DQBUF, &buf) < 0) {
@@ -352,6 +298,75 @@ bool RgaConverter::dequeueNow(const unsigned int type, int *index) {
     *index = static_cast<int>(buf.index);
     return true;
 }
+
+bool RgaConverter::scaleTo(const RkispFrame &src, const int dstFd, const size_t dstDataOffset) {
+    if (!mStreaming || src.dmabufFd < 0 || dstFd < 0) {
+        return false;
+    }
+    if (src.stride != mSrcStride || src.width != mSrcWidth || src.height != mSrcHeight) {
+        ALOGW("%s: source geometry mismatch frame=%dx%d stride=%d vs rga=%dx%d(b%dx%d) stride=%d",
+              __func__, src.width, src.height, src.stride, mSrcWidth, mSrcHeight,
+              mSrcBufferHeight, mSrcStride);
+        return false;
+    }
+
+    drainOutputs();
+    int outputIndex = -1;
+    for (int i = 0; i < mOutputCount; ++i) {
+        if (!mOutputBusy[i]) {
+            outputIndex = i;
+            break;
+        }
+    }
+    int captureIndex = -1;
+    for (int i = 0; i < mCaptureCount; ++i) {
+        if (!mCaptureBusy[i]) {
+            captureIndex = i;
+            break;
+        }
+    }
+    if (outputIndex < 0 || captureIndex < 0) {
+        ALOGE("%s: no free slot (out=%d cap=%d)", __func__, mOutputCount, mCaptureCount);
+        return false;
+    }
+
+    const size_t required = static_cast<size_t>(mSrcStride) * mSrcBufferHeight * 3 / 2;
+    const size_t length = src.length >= required ? src.length : required;
+    size_t dstLength = static_cast<size_t>(mDstStride) * mDstBufferHeight * 3 / 2;
+    if (dstDataOffset) {
+        const size_t need = dstDataOffset +
+                            static_cast<size_t>(mDstStride) * mDstVisibleHeight / 2;
+        if (need > dstLength) {
+            dstLength = need;
+        }
+    }
+    if (!queueDmabuf(kOutputType, outputIndex, src.dmabufFd, length, src.uvOffset)) {
+        return false;
+    }
+    mOutputBusy[outputIndex] = true;
+
+    if (!queueDmabuf(kCaptureType, captureIndex, dstFd, dstLength, dstDataOffset)) {
+        mOutputBusy[outputIndex] = false;
+        drainOutputs();
+        return false;
+    }
+    mCaptureBusy[captureIndex] = true;
+
+    int index = -1;
+    if (!dequeue(kCaptureType, &index, 300)) {
+        mCaptureBusy[captureIndex] = false;
+        drainOutputs();
+        ALOGE("%s: capture timeout", __func__);
+        return false;
+    }
+    if (index >= 0 && index < mCaptureCount) {
+        mCaptureBusy[index] = false;
+    }
+    drainOutputs();
+    return true;
+}
+
+void RgaConverter::release() { drainOutputs(); }
 
 void RgaConverter::drainOutputs() {
     int index = -1;
@@ -375,30 +390,20 @@ void RgaConverter::close() {
         mStreaming = false;
     }
 
-    for (auto &b : mOutputBuffers) {
-        if (b.addr != nullptr) {
-            munmap(b.addr, b.length);
-        }
-    }
-    for (auto &b : mCaptureBuffers) {
-        if (b.addr != nullptr) {
-            munmap(b.addr, b.length);
-        }
-    }
-    mOutputBuffers.clear();
-    mCaptureBuffers.clear();
-
     struct v4l2_requestbuffers req {};
     req.type = kOutputType;
-    req.memory = V4L2_MEMORY_MMAP;
+    req.memory = V4L2_MEMORY_DMABUF;
     xioctl(mFd, VIDIOC_REQBUFS, &req);
     req.type = kCaptureType;
+    req.memory = V4L2_MEMORY_DMABUF;
     xioctl(mFd, VIDIOC_REQBUFS, &req);
 
     ::close(mFd);
     mFd = -1;
-    mCaptureIndex = -1;
+    mOutputCount = 0;
+    mCaptureCount = 0;
     mOutputBusy.clear();
+    mCaptureBusy.clear();
 }
 
 }  // namespace camera

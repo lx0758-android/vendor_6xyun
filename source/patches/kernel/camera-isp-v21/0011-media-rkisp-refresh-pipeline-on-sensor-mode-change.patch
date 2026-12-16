@@ -1,0 +1,88 @@
+diff --git a/drivers/media/platform/rockchip/isp/capture.c b/drivers/media/platform/rockchip/isp/capture.c
+index f9a9af34287d..e74ea3c1cb9a 100644
+--- a/drivers/media/platform/rockchip/isp/capture.c
++++ b/drivers/media/platform/rockchip/isp/capture.c
+@@ -802,6 +802,14 @@ static int rkisp_set_fmt(struct rkisp_stream *stream,
+ 	struct v4l2_rect max_rsz;
+ 	u32 i, planes, imagsize = 0, xsubs = 1, ysubs = 1;
+ 
++	/* 传感器模式由 userspace 在 STREAMON 前切换；切回大分辨率时 ISP
++	 * 输入/裁剪可能还是旧的小尺寸，先按 sensor 当前模式刷新 pipeline，
++	 * 否则 S_FMT 会被 clamp 到旧尺寸。
++	 */
++	if (!try && dev->active_sensor &&
++	    (stream->id == RKISP_STREAM_MP || stream->id == RKISP_STREAM_SP))
++		rkisp_refresh_sensor_pipeline(dev);
++
+ 	fmt = find_fmt(stream, pixm->pixelformat);
+ 	if (!fmt) {
+ 		v4l2_err(&dev->v4l2_dev,
+diff --git a/drivers/media/platform/rockchip/isp/capture_v21.c b/drivers/media/platform/rockchip/isp/capture_v21.c
+index fc9fd5793f3d..fcdf05d2d99e 100644
+--- a/drivers/media/platform/rockchip/isp/capture_v21.c
++++ b/drivers/media/platform/rockchip/isp/capture_v21.c
+@@ -1490,6 +1490,14 @@ static void rkisp_buf_queue(struct vb2_buffer *vb)
+ 	 */
+ 	if (isp_fmt->mplanes == 1) {
+ 		for (i = 0; i < isp_fmt->cplanes - 1; i++) {
++			if (i == 0 && vb->planes[0].data_offset) {
++				/* 支持 gralloc NV12 带高度对齐：UV 平面偏移由
++				 * userspace 通过 DMABUF data_offset 传入。
++				 */
++				ispbuf->buff_addr[1] = ispbuf->buff_addr[0] +
++						       vb->planes[0].data_offset;
++				continue;
++			}
+ 			ispbuf->buff_addr[i + 1] = (i == 0) ?
+ 				ispbuf->buff_addr[i] +
+ 				pixm->plane_fmt[i].bytesperline *
+@@ -1752,7 +1760,7 @@ rkisp_start_streaming(struct vb2_queue *queue, unsigned int count)
+ 	if (atomic_read(&dev->cap_dev.refcnt) == 1 &&
+ 	    (dev->isp_inp & INP_CSI || dev->isp_inp & INP_DVP)) {
+ 		/* update sensor info when first streaming */
+-		ret = rkisp_update_sensor_info(dev);
++		ret = rkisp_refresh_sensor_pipeline(dev);
+ 		if (ret < 0) {
+ 			v4l2_err(v4l2_dev,
+ 				 "update sensor info failed %d\n",
+diff --git a/drivers/media/platform/rockchip/isp/dev.c b/drivers/media/platform/rockchip/isp/dev.c
+index ee35b9dd654d..fc7e93478c5f 100644
+--- a/drivers/media/platform/rockchip/isp/dev.c
++++ b/drivers/media/platform/rockchip/isp/dev.c
+@@ -630,6 +630,24 @@ static int _set_pipeline_default_fmt(struct rkisp_device *dev, bool is_init)
+ 	return 0;
+ }
+ 
++int rkisp_refresh_sensor_pipeline(struct rkisp_device *dev)
++{
++	struct rkisp_sensor_info *sensor = dev->active_sensor;
++	int ret;
++
++	ret = rkisp_update_sensor_info(dev);
++	if (ret < 0)
++		return ret;
++	sensor = dev->active_sensor;
++	if (!sensor)
++		return 0;
++	if (sensor->fmt[0].format.width != dev->isp_sdev.in_frm.width ||
++	    sensor->fmt[0].format.height != dev->isp_sdev.in_frm.height ||
++	    sensor->fmt[0].format.code != dev->isp_sdev.in_frm.code)
++		return _set_pipeline_default_fmt(dev, false);
++	return 0;
++}
++
+ static int subdev_notifier_complete(struct v4l2_async_notifier *notifier)
+ {
+ 	struct rkisp_device *dev;
+diff --git a/drivers/media/platform/rockchip/isp/rkisp.h b/drivers/media/platform/rockchip/isp/rkisp.h
+index f186f32c085b..5d4e1a5d898b 100644
+--- a/drivers/media/platform/rockchip/isp/rkisp.h
++++ b/drivers/media/platform/rockchip/isp/rkisp.h
+@@ -185,6 +185,7 @@ int rkisp_align_sensor_resolution(struct rkisp_device *dev,
+ struct media_pad *rkisp_media_entity_remote_pad(struct media_pad *pad);
+ 
+ int rkisp_update_sensor_info(struct rkisp_device *dev);
++int rkisp_refresh_sensor_pipeline(struct rkisp_device *dev);
+ 
+ u32 rkisp_mbus_pixelcode_to_v4l2(u32 pixelcode);
+ 

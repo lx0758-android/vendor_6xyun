@@ -43,6 +43,8 @@ struct CachedStreamBuffer {
     int32_t getStreamId() const { return mStreamId; }
     int64_t getBufferId() const { return mBufferId; }
     const native_handle_t *getBuffer() const { return mBuffer; }
+    // framework gralloc buffer 的 dmabuf fd（native handle 的第一个 fd）。
+    int getDmabufFd() const;
 
     void importAcquireFence(const NativeHandle &fence);
     bool waitAcquireFence(unsigned timeoutMs);

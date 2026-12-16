@@ -12,6 +12,12 @@
 # mediacodec 打不开，组件会以 "rkvdec_create failed" 结束。
 /dev/media*   0660   system   camera
 
+# V4L2 subdev 节点
+#
+# camera HAL 以 system 用户运行，切 1080p/5MP 采集时需要打开 ov5647 subdev
+# 下发 VIDIOC_SUBDEV_S_FMT 切换传感器模式；内核默认 0600 root root。
+/dev/v4l-subdev*   0660   system   camera
+
 # OP-TEE 设备节点
 #
 # optee 驱动注册两个 misc 设备：/dev/tee0（普通世界客户端，如 KeyMint HAL）

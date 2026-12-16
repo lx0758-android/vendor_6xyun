@@ -11,6 +11,7 @@
 #include <mediactl.h>
 #include <mediactl/mediactl-priv.h>
 #include <linux/videodev2.h>
+#include <linux/v4l2-subdev.h>
 #include "rkisp_control_loop.h"
 #include <utils/Log.h>
 #include "rkisp_control_aiq.h"
@@ -312,6 +313,35 @@ static int rkisp_get_media_info(const char *mdev_path) {
 }
 #endif
 
+static void query_sensor_size(void)
+{
+    for (int i = 0; i < CAMS_NUM_MAX; i++) {
+        if (!media_info.cams[i].link_enabled) {
+            continue;
+        }
+        int fd = open(media_info.cams[i].sd_sensor_path, O_RDWR | O_CLOEXEC);
+        if (fd < 0) {
+            ERR("open sensor %s failed: %s\n", media_info.cams[i].sd_sensor_path,
+                strerror(errno));
+            continue;
+        }
+        struct v4l2_subdev_format fmt;
+        memset(&fmt, 0, sizeof(fmt));
+        fmt.pad = 0;
+        fmt.which = V4L2_SUBDEV_FORMAT_ACTIVE;
+        if (ioctl(fd, VIDIOC_SUBDEV_G_FMT, &fmt) == 0) {
+            width = fmt.format.width;
+            height = fmt.format.height;
+            DBG("sensor %s mode %dx%d\n", media_info.cams[i].sd_sensor_path, width, height);
+        } else {
+            ERR("G_FMT sensor %s failed: %s\n", media_info.cams[i].sd_sensor_path,
+                strerror(errno));
+        }
+        close(fd);
+        break;
+    }
+}
+
 static void init_engine(void)
 {
     struct rkisp_cl_prepare_params_s params = {0};
@@ -536,24 +566,32 @@ int main(int argc, char **argv)
             exit(-1);
         }
         subscrible_stream_event(isp_fd, true);
-        init_engine();
 
         {
-            start_engine();
             DBG("wait stream start event...\n");
             wait_stream_event(isp_fd, CIFISP_V4L2_EVENT_STREAM_START, -1);
             DBG("wait stream start event success ...\n");
 
-            // start_engine();
+            /*
+             * 传感器模式由 HAL 在 STREAMON 前切换，这里在 STREAM_START 后
+             * 重新读取实际分辨率再 prepare，保证 1080p/5MP 切换时 rkaiq
+             * 按当前 sensor 模式初始化 ISP/3A。
+             */
+            query_sensor_size();
+            init_engine();
+            start_engine();
+            /* 按当前 sensor 模式固定 AE 帧率：1080p=30，5MP=15。 */
+            rkisp_cl_set_frame_rate(rkisp_engine,
+                                    (width == 1920 && height == 1080) ? 30 : 15);
 
             DBG("wait stream stop event...\n");
             wait_stream_event(isp_fd, CIFISP_V4L2_EVENT_STREAM_STOP, -1);
             DBG("wait stream stop event success ...\n");
 
             stop_engine();
+            deinit_engine();
         }
 
-        deinit_engine();
         subscrible_stream_event(isp_fd, false);
         close(isp_fd);
 
