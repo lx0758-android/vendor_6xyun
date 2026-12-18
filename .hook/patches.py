@@ -78,97 +78,121 @@ def apply_patch(checkout, repo, patch):
     return True
 
 
-def applied_in_temp_index(checkout, patches):
-    """用临时 index 判断整栈补丁哪些已经应用。
+def patch_paths(checkout, patches):
+    """收集补丁栈涉及的文件路径，返回 (paths, error)。"""
+    paths = set()
+    for patch in patches:
+        result = git(checkout, "apply", "--numstat", patch)
+        if result.returncode != 0:
+            return None, result.stderr.strip()
+        for line in result.stdout.splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 3 and parts[2]:
+                paths.add(parts[2])
+    return paths, None
 
-    单个补丁的 `git apply --reverse --check` 只看最终工作区。多个补丁修改
-    同一文件时，后一个补丁会改变前一个补丁的上下文，导致前一个补丁明明
-    已应用却 reverse-check 失败、forward-check 也失败（既不能反打，也不能
-    正打）。这里把当前工作区写进一个临时 index，再从最后一个补丁开始逐个
-    反向应用：能反向的就是已应用，能正向的就是未应用。整个过程只改临时
-    index，不碰工作区，也不会刷新文件时间。
+
+def stage_worktree_to_index(checkout, paths, env):
+    """把工作区中补丁涉及的路径写入临时 index，返回错误信息或 None。"""
+    for path in sorted(paths):
+        full = os.path.join(checkout, path)
+        if os.path.lexists(full):
+            result = git(checkout, "add", "-A", "--", path, env=env)
+            if result.returncode != 0:
+                return result.stderr.strip()
+            continue
+        tracked = git(checkout, "ls-files", "--error-unmatch", "--", path, env=env)
+        if tracked.returncode == 0:
+            result = git(
+                checkout, "update-index", "--force-remove", "--", path, env=env
+            )
+            if result.returncode != 0:
+                return result.stderr.strip()
+    return None
+
+
+def applied_in_temp_index(checkout, patches):
+    """用临时 index 判断补丁栈是否为前缀已应用状态。
+
+    补丁按序号构成一个栈，工作区只应处于“前 k 个已应用”的某个状态。
+    这里分别构造两份临时 index：一份是工作区快照，另一份从 HEAD 开始
+    按序正向应用补丁；每一步比较 tree，命中即得到已应用的前缀长度。
+    整个过程只写临时 index，不碰工作区，也不会刷新文件时间。
 
     返回 (ok, applied, error)，applied[i] 表示 patches[i] 已应用。
     """
-    index_fd, index_path = tempfile.mkstemp(prefix="6xyun-patches-")
-    os.close(index_fd)
-    env = dict(os.environ, GIT_INDEX_FILE=index_path)
+    paths, error = patch_paths(checkout, patches)
+    if paths is None:
+        return False, None, error
 
+    actual_fd, actual_path = tempfile.mkstemp(prefix="6xyun-patches-actual-")
+    os.close(actual_fd)
+    sim_fd, sim_path = tempfile.mkstemp(prefix="6xyun-patches-sim-")
+    os.close(sim_fd)
+    actual_env = dict(os.environ, GIT_INDEX_FILE=actual_path)
+    sim_env = dict(os.environ, GIT_INDEX_FILE=sim_path)
     try:
-        result = git(checkout, "read-tree", "HEAD", env=env)
+        result = git(checkout, "read-tree", "HEAD", env=actual_env)
         if result.returncode != 0:
             return False, None, result.stderr.strip()
+        error = stage_worktree_to_index(checkout, paths, actual_env)
+        if error:
+            return False, None, error
+        result = git(checkout, "write-tree", env=actual_env)
+        if result.returncode != 0:
+            return False, None, result.stderr.strip()
+        actual_tree = result.stdout.strip()
 
-        # 把补丁涉及的文件按工作区当前内容写入临时 index。
-        paths = set()
-        for patch in patches:
-            result = git(checkout, "apply", "--numstat", patch)
+        result = git(checkout, "read-tree", "HEAD", env=sim_env)
+        if result.returncode != 0:
+            return False, None, result.stderr.strip()
+        for i, patch in enumerate(patches):
+            result = git(checkout, "write-tree", env=sim_env)
             if result.returncode != 0:
                 return False, None, result.stderr.strip()
-            for line in result.stdout.splitlines():
-                parts = line.split("\t")
-                if len(parts) >= 3 and parts[2]:
-                    paths.add(parts[2])
-
-        if paths:
-            result = git(checkout, "add", "-A", "--", *sorted(paths), env=env)
+            if result.stdout.strip() == actual_tree:
+                applied = [True] * i + [False] * (len(patches) - i)
+                return True, applied, None
+            result = git(
+                checkout, "apply", "--cached", patch, env=sim_env
+            )
             if result.returncode != 0:
                 return False, None, result.stderr.strip()
 
-        applied = [False] * len(patches)
-        for i in range(len(patches) - 1, -1, -1):
-            patch = patches[i]
-            if git(
-                checkout, "apply", "--cached", "--reverse", "--check", patch, env=env
-            ).returncode == 0:
-                result = git(
-                    checkout, "apply", "--cached", "--reverse", patch, env=env
-                )
-                if result.returncode != 0:
-                    return False, None, result.stderr.strip()
-                applied[i] = True
-            elif git(
-                checkout, "apply", "--cached", "--check", patch, env=env
-            ).returncode == 0:
-                applied[i] = False
-            else:
-                result = git(
-                    checkout, "apply", "--cached", "--reverse", "--check", patch, env=env
-                )
-                return False, None, result.stderr.strip()
-
-        return True, applied, None
+        result = git(checkout, "write-tree", env=sim_env)
+        if result.returncode != 0:
+            return False, None, result.stderr.strip()
+        if result.stdout.strip() == actual_tree:
+            return True, [True] * len(patches), None
+        return False, None, "工作区状态与补丁栈不匹配"
     finally:
-        try:
-            os.unlink(index_path)
-        except OSError:
-            pass
+        for path in (actual_path, sim_path):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+
+def clean_stale_created_files(checkout, repo, patches):
+    """清理补丁新建但未被跟踪的残留文件，返回是否清理过。"""
+    removed = False
+    for patch in patches:
+        for f in sorted(new_files_in_patch(patch)):
+            full = os.path.join(checkout, f)
+            if not os.path.isfile(full):
+                continue
+            if git(checkout, "ls-files", "--error-unmatch", "--", f).returncode != 0:
+                os.remove(full)
+                print(f"[patch] removed stale file: {repo}/{f}")
+                removed = True
+    return removed
 
 
 def apply_repo(checkout, repo, patches):
     """幂等应用一个仓库的补丁，返回是否成功。"""
-    states = []
-    for patch in patches:
-        reverse_ok = (
-            git(checkout, "apply", "--reverse", "--check", patch).returncode == 0
-        )
-        forward_ok = git(checkout, "apply", "--check", patch).returncode == 0
-        states.append((reverse_ok, forward_ok))
-
-    # 常见路径：全部已应用 / 全部未应用，不需要临时 index。
-    if all(reverse_ok for reverse_ok, _ in states):
-        for patch in patches:
-            print(f"[patch] already applied: {repo}/{os.path.basename(patch)}")
-        return True
-    if all(forward_ok for _, forward_ok in states):
-        for patch in patches:
-            if not apply_patch(checkout, repo, patch):
-                return False
-        return True
-
-    # 混合状态，或某个补丁因为后续补丁改变上下文而两种检查都失败：
-    # 用临时 index 还原出“整栈已应用/未应用”的真实状态。
     ok, applied, error = applied_in_temp_index(checkout, patches)
+    if not ok and clean_stale_created_files(checkout, repo, patches):
+        ok, applied, error = applied_in_temp_index(checkout, patches)
     if not ok:
         print(f"[patch] FAILED: {repo}: {error}", file=sys.stderr)
         return False
