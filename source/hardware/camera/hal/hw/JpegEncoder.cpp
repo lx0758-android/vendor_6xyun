@@ -337,6 +337,27 @@ bool JpegEncoder::setup(const int width, const int height, const int quality) {
         return false;
     }
 
+    // Hantro 的 frmsize step 是 16，2592x1944 会被对齐成 2592x1952。
+    // 驱动支持 OUTPUT 队列 CROP：源仍按宏块对齐编码，但 JPEG SOF 中的
+    // 输出尺寸使用裁剪后的可见尺寸（高度可为任意值，宽度需 4 对齐）。
+    // 不设置时照片会多出底部 8 行填充。
+    bool cropSet = false;
+    if (codedWidth != width || codedHeight != height) {
+        v4l2_selection sel {};
+        sel.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
+        sel.target = V4L2_SEL_TGT_CROP;
+        sel.r.left = 0;
+        sel.r.top = 0;
+        sel.r.width = width;
+        sel.r.height = height;
+        if (xioctl(mFd, VIDIOC_S_SELECTION, &sel) < 0) {
+            ALOGW("JPEG crop %dx%d failed: %s; keep aligned %dx%d", width, height,
+                  strerror(errno), codedWidth, codedHeight);
+        } else {
+            cropSet = true;
+        }
+    }
+
     v4l2_control ctl {};
     ctl.id = V4L2_CID_JPEG_COMPRESSION_QUALITY;
     ctl.value = std::clamp(quality, 1, 100);
@@ -382,8 +403,9 @@ bool JpegEncoder::setup(const int width, const int height, const int quality) {
     mHeight = codedHeight;
     mQuality = quality;
     mStreaming = true;
-    ALOGI("JPEG encoder configured: src=%dx%d coded=%dx%d quality=%d", width, height,
-          mWidth, mHeight, mQuality);
+    ALOGI("JPEG encoder configured: src=%dx%d coded=%dx%d visible=%dx%d crop=%d quality=%d",
+          width, height, mWidth, mHeight, cropSet ? width : mWidth, cropSet ? height : mHeight,
+          cropSet ? 1 : 0, mQuality);
     return true;
 }
 

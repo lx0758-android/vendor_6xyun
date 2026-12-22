@@ -149,8 +149,9 @@ cc_binary {
 
 // MediaCodec 零拷贝转码探针：解码输出 surface -> 编码器，验证 v4l2_codec2
 // 的 AFBC 输入识别与首帧重协商（v4l2_codec2/0005）。
-// 系统可执行文件（依赖 libmediandk），手动 adb push 到 /data/local/tmp，
-// 不进入产品镜像。
+// vendor 可执行文件（/vendor/bin）：只依赖 LLNDK 的 libmediandk/libbinder_ndk
+// 与 liblog；源码不需要调用 ANativeWindow_* 函数，不能链接 libandroid.so
+// （它不是 LLNDK，vendor 命名空间找不到）。
 cc_binary {
     name: "afbc_transcode_test",
     vendor: true,
@@ -159,7 +160,6 @@ cc_binary {
         "shim/test/afbc_transcode_test.c",
     ],
     shared_libs: [
-        "libandroid",
         "libbinder_ndk",
         "liblog",
         "libmediandk",

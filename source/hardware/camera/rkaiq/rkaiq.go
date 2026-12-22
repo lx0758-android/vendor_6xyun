@@ -3,8 +3,6 @@ package rkaiqdefaults
 import (
     "android/soong/android"
     "android/soong/cc"
-    "fmt"   // required if we want to print usefull messages on the console
-    "os"
 )
 
 type Ex_srcs struct {
@@ -26,7 +24,6 @@ func rkaiqFlags(ctx android.BaseContext) []string {
     if board == "" || board == "rk3566" {
         board = "rk356x"
     }
-    fmt.Fprintf(os.Stderr, ">>>>>>>>>>>>>>>>>>>>> %s\n", board)
     if board == "rv1126" {
        cflags = append(cflags, "-DISP_HW_V20")
     }

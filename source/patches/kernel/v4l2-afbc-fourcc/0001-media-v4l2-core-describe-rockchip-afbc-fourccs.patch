@@ -1,0 +1,60 @@
+From: 6xyun <6xyun@localhost>
+Subject: [PATCH] media: v4l2: describe Rockchip AFBC fourccs
+
+rkvdec/rkvenc 驱动通过 VIDIOC_ENUM_FMT 枚举 Rockchip 私有 AFBC fourcc：
+  - YU08 = 'Y','U','0','8'（0x38305559，AFBC V2 YUV420 8bit，解码输出/编码输入）
+  - YV08 = 'Y','V','0','8'（AFBC V1 YUV420 8bit，ISP/相机输出）
+  - YU10 = 'Y','U','1','0'（AFBC V2 YUV420 10bit，解码输出）
+  - AB08 = 'A','B','0','8'（RGB AFBC，驱动识别后拒绝，编码仍回退 ABGR32）
+
+v4l_fill_fmtdesc() 没有这些 fourcc 的描述，每次枚举格式都会触发：
+  WARN(1, "Unknown pixelformat 0x38305559\n", fmt->pixelformat)
+表现为 boot 或 Codec2/媒体服务打开设备时 dmesg 打印
+`------------[ cut here ]------------` + `Unknown pixelformat 0x38305559`。
+
+改动：
+- 在 include/uapi/linux/videodev2.h 按现有厂商格式风格增加四个带厂商前缀的常量：
+  V4L2_PIX_FMT_ROCKCHIP_AFBC_YU08 / V4L2_PIX_FMT_ROCKCHIP_AFBC_YV08 /
+  V4L2_PIX_FMT_ROCKCHIP_AFBC_YU10 / V4L2_PIX_FMT_ROCKCHIP_AFBC_AB08；
+- 在 v4l_fill_fmtdesc() 中使用这些常量补充描述，不改变枚举顺序、
+  能力或格式语义；格式布局由 Rockchip 驱动按 AFBC 规则自行计算。
+
+验证：
+- 应用补丁并重编内核/刷新 boot 后，枚举编码/解码节点格式，
+  `dmesg` 不再出现 `Unknown pixelformat` 与 `v4l_enum_fmt` WARN；
+- `v4l2-ctl -d /dev/video11 --list-formats-out` / `--list-formats` 仍正常；
+- `v4l2-ctl -d /dev/video12 --list-formats-out` / `--list-formats` 仍正常。
+---
+diff --git a/drivers/media/v4l2-core/v4l2-ioctl.c b/drivers/media/v4l2-core/v4l2-ioctl.c
+index 5e019c10afa3..b98bdedfd548 100644
+--- a/drivers/media/v4l2-core/v4l2-ioctl.c
++++ b/drivers/media/v4l2-core/v4l2-ioctl.c
+@@ -1555,6 +1555,11 @@ static void v4l_fill_fmtdesc(struct v4l2_fmtdesc *fmt)
+ 		case V4L2_PIX_FMT_PISP_COMP2_GBRG: descr = "PiSP 8b GBGB/RGRG mode2 compr"; break;
+ 		case V4L2_PIX_FMT_PISP_COMP2_BGGR: descr = "PiSP 8b BGBG/GRGR mode2 compr"; break;
+ 		case V4L2_PIX_FMT_PISP_COMP2_MONO: descr = "PiSP 8b monochrome mode2 compr"; break;
++		/* Rockchip vendor AFBC fourccs exposed by rkvdec/rkvenc. */
++		case V4L2_PIX_FMT_ROCKCHIP_AFBC_YU08: descr = "Rockchip AFBC YU08 (V2 8-bit)"; break;
++		case V4L2_PIX_FMT_ROCKCHIP_AFBC_YV08: descr = "Rockchip AFBC YV08 (V1 8-bit)"; break;
++		case V4L2_PIX_FMT_ROCKCHIP_AFBC_YU10: descr = "Rockchip AFBC YU10 (V2 10-bit)"; break;
++		case V4L2_PIX_FMT_ROCKCHIP_AFBC_AB08: descr = "Rockchip AFBC AB08 (RGB8888)"; break;
+ 		default:
+ 			if (fmt->description[0])
+ 				return;
+diff --git a/include/uapi/linux/videodev2.h b/include/uapi/linux/videodev2.h
+index 6451ceadaf2c..ebe9710914b3 100644
+--- a/include/uapi/linux/videodev2.h
++++ b/include/uapi/linux/videodev2.h
+@@ -840,6 +840,12 @@ struct v4l2_pix_format {
+ #define V4L2_PIX_FMT_PISP_COMP2_BGGR	v4l2_fourcc('P', 'C', '2', 'B') /* PiSP 8-bit mode 2 compressed BGGR bayer */
+ #define V4L2_PIX_FMT_PISP_COMP2_MONO	v4l2_fourcc('P', 'C', '2', 'M') /* PiSP 8-bit mode 2 compressed monochrome */
+ 
++/* Rockchip vendor AFBC compressed formats */
++#define V4L2_PIX_FMT_ROCKCHIP_AFBC_YU08	v4l2_fourcc('Y', 'U', '0', '8') /* AFBC_V2 YUV420 8-bit */
++#define V4L2_PIX_FMT_ROCKCHIP_AFBC_YV08	v4l2_fourcc('Y', 'V', '0', '8') /* AFBC_V1 YUV420 8-bit */
++#define V4L2_PIX_FMT_ROCKCHIP_AFBC_YU10	v4l2_fourcc('Y', 'U', '1', '0') /* AFBC_V2 YUV420 10-bit */
++#define V4L2_PIX_FMT_ROCKCHIP_AFBC_AB08	v4l2_fourcc('A', 'B', '0', '8') /* RGB AFBC */
++
+ /* Renesas RZ/V2H CRU packed formats. 64-bit units with contiguous pixels */
+ #define V4L2_PIX_FMT_RAW_CRU10	v4l2_fourcc('C', 'R', '1', '0')
+ #define V4L2_PIX_FMT_RAW_CRU12	v4l2_fourcc('C', 'R', '1', '2')

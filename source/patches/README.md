@@ -14,7 +14,8 @@ patches/
 │   └── external/v4l2_codec2/
 ├── kernel/<主题>/                # 内核补丁（来源、基线等见各自 README）
 │   ├── hdmi-hotplug/
-│   └── rkvenc-v1/
+│   ├── rkvenc-v1/
+│   └── v4l2-afbc-fourcc/
 └── optee_os/                     # OP-TEE 平台/性能补丁（留档 + 重建）
 ```
 

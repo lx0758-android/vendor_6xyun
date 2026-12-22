@@ -34,7 +34,8 @@
 #include <unistd.h>
 
 #include <android/binder_process.h>
-#include <android/native_window.h>
+// NdkMediaCodec.h 已前向声明 ANativeWindow；不能依赖系统专用头文件
+// <android/native_window.h> 或 libandroid.so（vendor 命名空间不可用）。
 #include <media/NdkMediaCodec.h>
 #include <media/NdkMediaExtractor.h>
 #include <media/NdkMediaFormat.h>
