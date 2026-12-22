@@ -58,7 +58,16 @@ bool isSupportedFormat(const int format) {
            format == HAL_PIXEL_FORMAT_BLOB;
 }
 
+bool isSmallPreviewSize(const int32_t width, const int32_t height) {
+    return (width == 640 && height == 480) || (width == 640 && height == 360);
+}
+
 bool isSupportedSize(const int32_t width, const int32_t height) {
+    return (width == 1920 && height == 1080) || (width == 2592 && height == 1944) ||
+           isSmallPreviewSize(width, height);
+}
+
+bool isSupportedJpegSize(const int32_t width, const int32_t height) {
     return (width == 1920 && height == 1080) || (width == 2592 && height == 1944);
 }
 
@@ -260,31 +269,49 @@ bool RkispCamera::configure(const std::vector<StreamTarget> &targets,
     mDirectStreamId = directStreamId;
     clearBufferLayoutCache();
 
+    bool hasJpeg = false;
+    bool has5mpTarget = false;
+    bool has1080pTarget = false;
+    bool has5mpJpeg = false;
     int32_t captureWidth = 0;
     int32_t captureHeight = 0;
-    bool hasJpeg = false;
     for (const auto &target : targets) {
-        if (!isSupportedFormat(target.format) || !isSupportedSize(target.width, target.height)) {
+        const bool isJpeg = target.format == HAL_PIXEL_FORMAT_BLOB;
+        const bool formatOk = isSupportedFormat(target.format);
+        const bool sizeOk = isJpeg ? isSupportedJpegSize(target.width, target.height)
+                                   : isSupportedSize(target.width, target.height);
+        if (!formatOk || !sizeOk) {
             ALOGE("%s: unsupported stream id=%d %dx%d fmt=0x%x", __func__, target.id,
                   target.width, target.height, target.format);
             return false;
         }
-        if (target.format == HAL_PIXEL_FORMAT_BLOB) {
-            // BLOB（JPEG）流不参与采集尺寸选择：API1 会同时配置 5MP JPEG +
-            // 1080p 预览，5MP 采集与 30fps 请求会让 sensor/DPHY 模式不匹配。
+        if (isJpeg) {
             hasJpeg = true;
+            if (target.width == 2592 && target.height == 1944) {
+                has5mpJpeg = true;
+            }
             continue;
         }
-        const int64_t area = static_cast<int64_t>(target.width) * target.height;
-        if (area > static_cast<int64_t>(captureWidth) * captureHeight) {
-            captureWidth = target.width;
-            captureHeight = target.height;
+        if (target.width == 2592 && target.height == 1944) {
+            has5mpTarget = true;
+        } else if (target.width == 1920 && target.height == 1080) {
+            has1080pTarget = true;
         }
     }
 
-    if (captureWidth == 0 || captureHeight == 0) {
-        ALOGE("%s: no YUV stream target", __func__);
-        return false;
+    // 采集尺寸仍只使用两种 sensor 模式：
+    //   * 非 BLOB 流显式请求 5MP -> 5MP@15；
+    //   * 非 BLOB 流请求 1080p（含 API1 录像的 1080p 预览/编码 + 5MP JPEG）
+    //     优先 1080p@30，避免 5MP 采集与 30fps 请求导致 sensor/DPHY 模式不匹配；
+    //   * 只有小尺寸预览（如 CameraX Aperture 的 640x480 预览 + 5MP JPEG）时，
+    //     若存在 5MP JPEG 则按 5MP 采集，否则按 1080p 采集；
+    //   * 小尺寸预览统一由 RGA 从采集帧缩放输出。
+    if (has5mpTarget || (!has1080pTarget && has5mpJpeg)) {
+        captureWidth = 2592;
+        captureHeight = 1944;
+    } else {
+        captureWidth = 1920;
+        captureHeight = 1080;
     }
     bool hasMixedOutputSizes = false;
     for (const auto &target : targets) {
@@ -339,10 +366,39 @@ bool RkispCamera::configure(const std::vector<StreamTarget> &targets,
             int cropWidth = captureWidth;
             int cropHeight = captureHeight;
             if (rgaTarget->width != captureWidth || rgaTarget->height != captureHeight) {
-                cropHeight = cropWidth * rgaTarget->height / rgaTarget->width;
-                cropHeight &= ~1;
-                cropX = 0;
-                cropY = ((captureHeight - cropHeight) / 2) & ~1;
+                // 按目标宽高比从采集帧中心裁出最大合法区域，再交给 RGA 缩放。
+                // 不能只按目标宽度反推高度：例如 1080p(16:9) 出 640x480(4:3)
+                // 会算出 cropHeight=1440 > 1080、cropY=-180，导致 RGA 配置失败
+                // 并回退到 CPU 中心裁剪（录像预览被裁成画面中心的一小块）。
+                const int64_t captureScaled =
+                        static_cast<int64_t>(captureWidth) * rgaTarget->height;
+                const int64_t targetScaled =
+                        static_cast<int64_t>(captureHeight) * rgaTarget->width;
+                if (captureScaled >= targetScaled) {
+                    // 采集宽高比比目标更宽：保留全高，水平居中裁剪。
+                    cropHeight = captureHeight;
+                    cropWidth = static_cast<int>(
+                            static_cast<int64_t>(captureHeight) * rgaTarget->width /
+                            rgaTarget->height);
+                    cropWidth &= ~1;
+                    if (cropWidth > captureWidth) {
+                        cropWidth = captureWidth & ~1;
+                    }
+                    cropX = ((captureWidth - cropWidth) / 2) & ~1;
+                    cropY = 0;
+                } else {
+                    // 采集宽高比比目标更高（更窄）：保留全宽，垂直居中裁剪。
+                    cropWidth = captureWidth;
+                    cropHeight = static_cast<int>(
+                            static_cast<int64_t>(captureWidth) * rgaTarget->height /
+                            rgaTarget->width);
+                    cropHeight &= ~1;
+                    if (cropHeight > captureHeight) {
+                        cropHeight = captureHeight & ~1;
+                    }
+                    cropX = 0;
+                    cropY = ((captureHeight - cropHeight) / 2) & ~1;
+                }
             }
             if (mRgaConfigured) {
                 mRga.close();

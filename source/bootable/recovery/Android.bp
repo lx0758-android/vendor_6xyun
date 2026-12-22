@@ -20,6 +20,10 @@ cc_library_static {
         "recovery_ui.cpp",
     ],
     shared_libs: [
+        "libbase",
         "librecovery_ui",
+    ],
+    static_libs: [
+        "libminui",
     ],
 }

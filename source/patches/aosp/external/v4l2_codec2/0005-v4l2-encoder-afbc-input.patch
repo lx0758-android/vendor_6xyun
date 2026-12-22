@@ -34,22 +34,22 @@ map），后续 QBUF 也拿不到正确的 stride/大小。相机（ISP AFBC_V1�
 
 ---
 diff --git a/common/Fourcc.cpp b/common/Fourcc.cpp
-index 7ff9249..a66e081 100644
+index 9f93b7d..147df41 100644
 --- a/common/Fourcc.cpp
 +++ b/common/Fourcc.cpp
-@@ -38,6 +38,8 @@ std::optional<Fourcc> Fourcc::fromUint32(uint32_t fourcc) {
-     case YM16:
+@@ -39,6 +39,8 @@ std::optional<Fourcc> Fourcc::fromUint32(uint32_t fourcc) {
      case MT21:
      case MM21:
+     case P010:
 +    case YU08:
 +    case YV08:
          return Fourcc(static_cast<Value>(fourcc));
      }
      ALOGV("Unmapped fourcc: %s", fourccToString(fourcc).c_str());
-@@ -180,6 +182,12 @@ VideoPixelFormat Fourcc::toVideoPixelFormat() const {
-     // be mapped to PIXEL_FORMAT_NV12.
-     case MM21:
+@@ -186,6 +188,12 @@ VideoPixelFormat Fourcc::toVideoPixelFormat() const {
          return VideoPixelFormat::NV12;
+     case P010:
+         return VideoPixelFormat::P010;
 +    // YU08 是 AFBC 压缩的 YUV420 8bit。它的平面布局不是线性的，但这里
 +    // 只需要一个 VideoPixelFormat 用于比较/描述，映射到 NV12；实际 AFBC
 +    // 布局由 V4L2Device::v4L2FormatToVideoFrameLayout() 单独处理。
@@ -59,32 +59,32 @@ index 7ff9249..a66e081 100644
      }
  
      ALOGE("Unmapped Fourcc: %s", toString().c_str());
-@@ -212,6 +220,8 @@ std::optional<Fourcc> Fourcc::toSinglePlanar() const {
-     case YUYV:
+@@ -219,6 +227,8 @@ std::optional<Fourcc> Fourcc::toSinglePlanar() const {
      case NV12:
      case NV21:
+     case P010:
 +    case YU08:
 +    case YV08:
          return Fourcc(mValue);
      case YM12:
          return Fourcc(YU12);
-@@ -245,6 +255,8 @@ bool Fourcc::isMultiPlanar() const {
-     case YUYV:
+@@ -253,6 +263,8 @@ bool Fourcc::isMultiPlanar() const {
      case NV12:
      case NV21:
+     case P010:
 +    case YU08:
 +    case YV08:
          return false;
      case YM12:
      case YM21:
 diff --git a/common/include/v4l2_codec2/common/Fourcc.h b/common/include/v4l2_codec2/common/Fourcc.h
-index 972a4a3..6e63572 100644
+index 1b853a8..46481b2 100644
 --- a/common/include/v4l2_codec2/common/Fourcc.h
 +++ b/common/include/v4l2_codec2/common/Fourcc.h
-@@ -109,6 +109,14 @@ public:
-         // Maps to V4L2_PIX_FMT_MM21.
-         // It is used for MT8183 hardware video decoder.
-         MM21 = composeFourcc('M', 'M', '2', '1'),
+@@ -113,6 +113,14 @@ public:
+         // P010 single-planar format.
+         // https://linuxtv.org/downloads/v4l-dvb-apis/userspace-api/v4l/pixfmt-yuv-planar.html
+         P010 = composeFourcc('P', '0', '1', '0'),
 +
 +        // AFBC 压缩的 YUV420 8bit（fourcc 与 DRM_FORMAT_YUV420_8BIT 相同）。
 +        // rkvenc 用 V4L2_PIX_FMT_YU08 接收解码器输出的 AFBC 缓冲；它没有
@@ -305,10 +305,10 @@ index 2b1dc52..514c992 100644
  
      using FetchOutputBufferCB =
 diff --git a/v4l2/V4L2Device.cpp b/v4l2/V4L2Device.cpp
-index 0190deb..9ae13c2 100644
+index f8df182..24b2638 100644
 --- a/v4l2/V4L2Device.cpp
 +++ b/v4l2/V4L2Device.cpp
-@@ -1829,6 +1829,13 @@ ui::Size V4L2Device::allocatedSizeFromV4L2Format(const struct v4l2_format& forma
+@@ -1906,6 +1906,13 @@ ui::Size V4L2Device::allocatedSizeFromV4L2Format(const struct v4l2_format& forma
              return codedSize;
          }
          frameFormat = frameFourcc->toVideoPixelFormat();
@@ -322,7 +322,7 @@ index 0190deb..9ae13c2 100644
      } else {
          bytesPerLine = base::checked_cast<int>(format.fmt.pix.bytesperline);
          sizeimage = base::checked_cast<int>(format.fmt.pix.sizeimage);
-@@ -2011,6 +2018,18 @@ std::optional<VideoFrameLayout> V4L2Device::v4L2FormatToVideoFrameLayout(
+@@ -2088,6 +2095,18 @@ std::optional<VideoFrameLayout> V4L2Device::v4L2FormatToVideoFrameLayout(
      }
      const v4l2_pix_format_mplane& pixMp = format.fmt.pix_mp;
      const uint32_t& pixFmt = pixMp.pixelformat;

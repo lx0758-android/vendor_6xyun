@@ -8,10 +8,12 @@
 
 ```text
 patches/
-├── aosp/<仓库路径>/              # AOSP 仓库补丁，路径与代码树一致
+├── aosp/<仓库路径>/              # AOSP / LineageOS 仓库补丁，路径与代码树一致
 │   ├── external/drm_hwcomposer/
 │   ├── external/minigbm/
-│   └── external/v4l2_codec2/
+│   ├── external/v4l2_codec2/
+│   ├── hardware/interfaces/
+│   └── system/cros-codecs/
 ├── kernel/<主题>/                # 内核补丁（来源、基线等见各自 README）
 │   ├── hdmi-hotplug/
 │   ├── rkvenc-v1/
@@ -40,9 +42,12 @@ patches/
 ## 应用方式
 
 ```bash
-python3 vendor/6xyun/.hook/patches.py            # 手动重放补丁，幂等
-source build/envsetup.sh                          # vendorsetup.sh 会自动调用
+python3 vendor/6xyun/.hook/patches.py            # 手动重放/检查补丁，幂等
 ```
+
+日常同步流程中由 `repo post-sync` 钩子自动执行 `links.py` 与 `patches.py`；
+`vendorsetup.sh` 只负责环境初始化，不重复执行补丁（避免每次打开 shell 都触发
+git 检查）。若未经过 `repo sync` 而直接恢复工作区，可手动执行上面的命令。
 
 `repo sync` 需要带 `--force-checkout`：它会把上次应用的补丁当作未提交修改丢弃，
 随后由 `post-sync.py` 钩子自动重放补丁。
@@ -77,26 +82,38 @@ repo sync -c -d --force-checkout
 不要从干净上游另生成一份“覆盖旧补丁”的版本，否则会出现两个补丁各自包含
 同一批改动、按序重放必然冲突。
 
+### LineageOS 24.0 基线说明
+
+- `external/drm_hwcomposer`、`external/minigbm` 与现有 AOSP 26Q2 提交一致，补丁可直接按序应用。
+- `hardware/interfaces` 使用 LineageOS fork，当前补丁基于其工作区 HEAD 验证通过。
+- `external/v4l2_codec2` 使用 LineageOS fork（已包含 AIDL 迁移、RGBA 格式支持、HEVC level
+  转换与 AV1/P010 等提交），设备补丁已据此重基：`0002` 的组件商店注册沿用
+  `ro.vendor.v4l2_codec2.encoder.supported.hevc` 属性门控，`0005` 的 AFBC Fourcc 修改与
+  Lineage 新增的 P010 声明合并，其余补丁按新基线顺序重新生成。
+- `system/cros-codecs` 由本地 manifest 引入 AOSP `main` 分支，14 个补丁在
+  `5ff6d693ffae0b36935b8fc13092c733b4c2646f` 上验证通过；若上游漂移导致补丁上下文变化，
+  需重新验证补丁或固定提交后再更新本说明。
+
 ### 验证：临时工作区重放 + diff
 
 验证补丁是否完整覆盖当前工作区，不要依赖单补丁的 reverse-check，直接重放：
 
 ```bash
 repo_root=$(pwd)
-for repo in external/drm_hwcomposer external/minigbm \
-            external/v4l2_codec2 system/cros-codecs; do
+for repo in external/drm_hwcomposer external/minigbm external/v4l2_codec2 \
+            hardware/interfaces system/cros-codecs; do
     patch_dir="$repo_root/vendor/6xyun/source/patches/aosp/$repo"
     tmp=$(mktemp -d "/tmp/opencode/patch-verify-XXXXXX")
     git -C "$repo" worktree add --detach "$tmp" HEAD >/dev/null
     for patch in "$patch_dir"/*.patch; do
         git -C "$tmp" apply "$patch" || echo "APPLY FAIL: $repo/$(basename "$patch")"
     done
-    diff -ru --exclude=.git "$tmp" "$repo" && echo "MATCH: $repo"
+    diff -ru --no-dereference --exclude=.git "$tmp" "$repo" && echo "MATCH: $repo"
     git -C "$repo" worktree remove --force "$tmp"
 done
 ```
 
-`diff` 无输出即表示补丁从干净上游完整复现了工作区。当前四个仓库均已通过。
+`diff` 无输出即表示补丁从干净上游完整复现了工作区。当前五个仓库均已通过。
 
 `kernel/` 下的补丁不参与 Android 构建，由维护者在内核仓库按各自 README 说明处理。
 

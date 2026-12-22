@@ -64,9 +64,24 @@ struct SupportedSize {
 };
 
 constexpr SupportedSize kPreviewSizes[] = {
-        {1920, 1080},
         {2592, 1944},
+        {1920, 1080},
+        // CameraX 会按显示尺寸限制 Preview 输出面积（800x480 时上限约
+        // 800x480），只声明 5MP/1080p 会被 maxResolution 全部过滤掉，
+        // 导致 Aperture 报 "No available output size is found for PreviewConfig"。
+        // 补充 4:3 与 16:9 的小尺寸预览，由 HAL 侧采集大流后经 RGA 缩放输出。
+        {640, 480},
+        {640, 360},
 };
+
+bool isSmallPreviewSize(int32_t width, int32_t height) {
+    return (width == 640 && height == 480) || (width == 640 && height == 360);
+}
+
+bool isSupportedOutputSize(int32_t width, int32_t height) {
+    return (width == 2592 && height == 1944) || (width == 1920 && height == 1080) ||
+           isSmallPreviewSize(width, height);
+}
 
 // JPEG 只声明能力，P1 暂不处理 BLOB 流（P3 接 /dev/video14）。
 constexpr SupportedSize kJpegSizes[] = {
@@ -227,8 +242,8 @@ ndk::ScopedAStatus CameraDevice::getCameraCharacteristics(CameraMetadata *metada
         constexpr int64_t kJpegStallNs = 33333333;      // 30fps
         for (const auto &size : kPreviewSizes) {
             const int64_t minFrameNs =
-                    (size.width == 1920 && size.height == 1080) ? k1080pMinFrameNs
-                                                               : kFrameDurationNs;
+                    (size.width == 2592 && size.height == 1944) ? kFrameDurationNs
+                                                                : k1080pMinFrameNs;
             for (const int32_t fmt : kSupportedFormats) {
                 addStreamConfig(fmt, size.width, size.height, minFrameNs, 0);
             }
@@ -428,10 +443,11 @@ bool CameraDevice::isStreamCombinationSupportedImpl(const StreamConfiguration &c
             return false;
         }
 
+        if (!isSupportedOutputSize(s.width, s.height)) {
+            return false;
+        }
         if (s.width == 2592 && s.height == 1944) {
             ++largeStreams;
-        } else if (!(s.width == 1920 && s.height == 1080)) {
-            return false;
         }
     }
 

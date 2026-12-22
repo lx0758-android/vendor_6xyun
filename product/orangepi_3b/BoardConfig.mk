@@ -32,10 +32,10 @@ BOARD_BUILD_PARMETERS_TXT := true
 UBOOT_DIR := u-boot/build
 
 # kmr_hal 启动时会校验 ro.vendor.build.security_patch 的 YYYY-MM-DD 格式。
-# AOSP 的 VENDOR_SECURITY_PATCH 没有默认值，需要产品显式给出；这里与
-# release config 的 RELEASE_PLATFORM_SECURITY_PATCH（cp2a = 2026-06-05）
-# 保持一致。BoardConfig 解析时该变量不一定已经可用，因此给同步的兜底值。
-VENDOR_SECURITY_PATCH := $(if $(PLATFORM_SECURITY_PATCH),$(PLATFORM_SECURITY_PATCH),2026-06-05)
+# AOSP 的 VENDOR_SECURITY_PATCH 没有默认值，需要产品显式给出；优先跟随
+# 平台安全补丁变量，BoardConfig 解析时该变量不一定已可用，因此兜底值
+# 与 LineageOS cp2a 的 RELEASE_PLATFORM_SECURITY_PATCH（2026-12-01）对齐。
+VENDOR_SECURITY_PATCH := $(if $(PLATFORM_SECURITY_PATCH),$(PLATFORM_SECURITY_PATCH),$(if $(RELEASE_PLATFORM_SECURITY_PATCH),$(RELEASE_PLATFORM_SECURITY_PATCH),2026-12-01))
 
 PRODUCT_COPY_FILES += \
     $(UBOOT_DIR)/idbloader.img:idbloader.img \
@@ -45,7 +45,7 @@ PRODUCT_COPY_FILES += \
 # 非 A/B 形态
 # ---------------------------------------------------------------------------
 AB_OTA_UPDATER := false
-# aosp_arm64 会以 ?= 设置 AB_OTA_PARTITIONS，非 A/B 下必须显式清空，
+# 通用产品基础配置会以 ?= 设置 AB_OTA_PARTITIONS，非 A/B 下必须显式清空，
 # 否则与 AB_OTA_UPDATER=false 冲突（core/Makefile:6403）。
 AB_OTA_PARTITIONS :=
 
@@ -55,13 +55,20 @@ AB_OTA_PARTITIONS :=
 KERNEL_DIR := kernel-6.18/out/orangepi3b/dist
 
 BOARD_BOOTIMAGE_PARTITION_SIZE := 67108864 # 64 MiB
-BOARD_PREBUILT_KERNEL := $(KERNEL_DIR)/Image
+# LineageOS 的 builder 会通过 vendor/lineage/build/tasks/kernel.mk 接入内核：
+# 定义 TARGET_PREBUILT_KERNEL 与 BOARD_KERNEL_IMAGE_NAME 后走预编译分支，
+# 由 INSTALLED_KERNEL_TARGET 规则生成 $(PRODUCT_OUT)/kernel；不再额外通过
+# PRODUCT_COPY_FILES 复制内核，避免重复规则。
+#
+# 设备树位于 vendor/6xyun/... 时，kernel.mk 的 TARGET_AUTO_KDIR 只替换
+# 开头的 device/，会回落到实际存在的产品目录并误判为存在内核源码树；显式
+# 清空 TARGET_KERNEL_SOURCE 让预编译分支生效，不要求 TARGET_KERNEL_CONFIG。
+TARGET_KERNEL_SOURCE :=
+BOARD_KERNEL_IMAGE_NAME := Image
+TARGET_PREBUILT_KERNEL := $(KERNEL_DIR)/Image
 BOARD_USES_GENERIC_KERNEL_IMAGE := true
 BOARD_BOOT_HEADER_VERSION := 4
 BOARD_MKBOOTIMG_ARGS += --header_version $(BOARD_BOOT_HEADER_VERSION)
-
-PRODUCT_COPY_FILES += \
-    $(KERNEL_DIR)/Image:kernel
 
 # ---------------------------------------------------------------------------
 # 内核模块（随厂商启动镜像交付）
@@ -153,6 +160,9 @@ BOARD_DO_NOT_STRIP_VENDOR_RAMDISK_MODULES := true
 # ---------------------------------------------------------------------------
 BOARD_VENDOR_BOOTIMAGE_PARTITION_SIZE := 67108864 # 64 MiB
 BOARD_MOVE_RECOVERY_RESOURCES_TO_VENDOR_BOOT := true
+# LineageOS 的 BoardConfigLineage.mk 默认 ?= true，会按独立 recovery 镜像
+# 语义打包；本设备恢复资源全部在 vendor_boot，显式关闭。
+BOARD_USES_FULL_RECOVERY_IMAGE := false
 # recovery 的 minui 只支持 4 字节像素：gr_clear()/gr_blit()/gr_text() 都按
 # uint32_t 逐像素写入（bootable/recovery/minui/graphics.cpp），而
 # GRSurfaceDrm 在未指定格式时回落到 DRM_FORMAT_RGB565（2 字节/像素），
@@ -251,12 +261,14 @@ TARGET_COPY_OUT_PRODUCT := product
 BOARD_PRODUCTIMAGE_FILE_SYSTEM_TYPE := ext4
 
 BOARD_BUILD_SUPER_IMAGE_BY_DEFAULT := true
-# 4 GiB / 组约 2 GiB 沿用自 A/B（单 super 装两套镜像），非 A/B 只用到一半，余量刻意保留。
-# 要回收空间：组尺寸提到 ~4094 MiB 则只需刷 super.img；缩 super 尺寸则需连 GPT 一起重刷。
+# 非 A/B 单 super 只有一个槽位。LineageOS 公共产品加入的应用与资源使
+# system(约1444 MiB)+vendor(约272 MiB)+product(约438 MiB) 合计超过原
+# 2044 MiB 的组上限；扩展到 4094 MiB 复用既有 4 GiB super 容量，仅需更新
+# super.img，不改变 GPT 分区表（若缩 super 尺寸才需连 GPT 一起重刷）。
 BOARD_SUPER_PARTITION_SIZE := 4294967296 # 4096 MiB
 BOARD_SUPER_PARTITION_GROUPS := default_dynamic_partitions
 BOARD_DEFAULT_DYNAMIC_PARTITIONS_PARTITION_LIST := system vendor product
-BOARD_DEFAULT_DYNAMIC_PARTITIONS_SIZE := 2143289344 # 约 2044 MiB，非 A/B 下可提升
+BOARD_DEFAULT_DYNAMIC_PARTITIONS_SIZE := 4293918720 # 4094 MiB，非 A/B 单槽可用
 
 # ---------------------------------------------------------------------------
 # 用户数据分区

@@ -14,6 +14,29 @@ description: 在用户指定的 Docker 容器里执行任意命令，输入是�
 - 不做设备操作（`adb` / `fastboot` / `scp` 等）。
 - 不猜测容器、目录或命令：三项都由调用方显式给出。
 
+## 上下文控制（必须遵守）
+
+构建和长命令很容易把上下文塞满，必须遵守以下规则：
+
+- **输出落盘，不要回显到对话**：命令的输出只写入 `--log` 日志，禁止在对话中
+  `cat` 整个构建日志或把大段 stdout/stderr 原样返回。
+- **只读摘要**：成功时最多读取日志最后几行确认构建成功/失败标记；失败时只
+  提取 `FAILED:`、`error:`、`Error:` 等错误附近少量关键行，例如：
+  ```bash
+  tail -n 40 out/agent-build.log
+  grep -nE 'FAILED:|error:|Error [0-9]' out/agent-build.log | tail -n 30
+  ```
+  不要把完整编译日志、数千行 `warning` 或命令回显带回上下文。
+- **最小目标与增量优先**：只改 HAL/产品配置时用 `vendorbootimage`、`vendorimage`、
+  `superimage` 等最小目标；只有明确需要时才执行全量 `make`。避免习惯性 `-j$(nproc)`
+  全量构建，资源受限时按用户指定线程数（如 `-j28`）。
+- **等待通知，不轮询**：长构建放后台执行，依赖完成通知；不要反复 `tail`/`ps` 轮询
+  进度，也不要重复读取同一份日志。
+- **搜索必须限范围并截断**：禁止在 AOSP/内核根目录无差别 `rg`/`find`；先限定到
+  相关目录或模块路径，并配合 `head`/`tail` 或明确行数上限，避免把海量匹配刷进上下文。
+- **大对象进临时文件**：长日志、反汇编、完整源码转储先写临时文件，只把结论和必要的
+  几行证据带回对话。
+
 ## 输入 / 输出契约
 
 ```bash
@@ -53,18 +76,25 @@ AOSP vendor 镜像（`lunch` 属于命令的一部分，由调用方决定）：
 
 ```bash
 scripts/run.sh --container <容器> \
-  --workdir /home/liux/projects/android/android_17 \
+  --workdir ~/projects/android/android_17 \
   --cmd 'if [ -z "$TARGET_PRODUCT" ]; then source build/envsetup.sh && lunch <product> <variant>; fi; m vendorimage -j$(nproc)' \
-  --log /home/liux/projects/android/android_17/out/agent-build.log
+  --log ~/projects/android/android_17/out/agent-build.log
+```
+
+```bash
+scripts/run.sh --container <容器> \
+  --workdir ~/projects/android/android_lineage_24.0 \
+  --cmd 'if [ -z "$TARGET_PRODUCT" ]; then source build/envsetup.sh && lunch <product> <variant>; fi; m vendorimage -j$(nproc)' \
+  --log ~/projects/android/android_lineage_24.0/out/agent-build.log
 ```
 
 内核构建（Bazel/Kleaf）：
 
 ```bash
 scripts/run.sh --container <容器> \
-  --workdir /home/liux/projects/android/kernel_android-17-6.18 \
+  --workdir ~/projects/android/kernel_android-17-6.18 \
   --cmd 'tools/bazel run --config=fast --jobs=$(nproc) --keep_going --make_jobs=$(nproc) --make_keep_going //common:orangepi3b_dist' \
-  --log /home/liux/projects/android/android_17/out/agent-kernel.log
+  --log ~/projects/android/kernel_android-17-6.18/out/agent-kernel.log
 ```
 
 任意命令：
@@ -96,7 +126,7 @@ scripts/run.sh --container <容器> --workdir ~/projects/x --cmd 'ninja -C build
 scripts/run.sh --container kernel \
   --workdir ~/projects/android/kernel_android-17-6.18 \
   --cmd 'tools/bazel run --config=fast --jobs=$(nproc) --keep_going --make_jobs=$(nproc) --make_keep_going //common:orangepi3b_dist' \
-  --log ~/projects/android/android_17/out/agent-kernel.log
+  --log ~/projects/android/kernel_android-17-6.18/out/agent-kernel.log
 ```
 
 - 内核改动用 `//common:orangepi3b_dist` 出 `out/orangepi3b/dist/`（含 `.ko`）。

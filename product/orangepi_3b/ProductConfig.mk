@@ -1,11 +1,12 @@
 #
-# OrangePi-3B (RK3566) 产品定义
+# OrangePi-3B (RK3566) 设备与 LineageOS 24.0 产品配置
 #
-# 本阶段提供构建骨架与最小可开机硬件服务集合（显示、音频、电源、健康、密钥）。
+# 继承关系：AOSP 64 位基础与非蜂窝整机基础 -> 设备配置与 TEE -> LineageOS
+# 面向 WiFi-only 平板的公共产品配置 -> 产品标识与出厂区域默认值。
 #
 
 $(call inherit-product, $(SRC_TARGET_DIR)/product/core_64_bit.mk)
-$(call inherit-product, $(SRC_TARGET_DIR)/product/aosp_arm64.mk)
+$(call inherit-product, $(SRC_TARGET_DIR)/product/full_base.mk)
 $(call inherit-product, $(SRC_TARGET_DIR)/product/generic_ramdisk.mk)
 
 # TEE 栈（tee-supplicant、KeyMint TA/HAL）统一由 vendor/6xyun/source/tee/tee.mk 安装。
@@ -44,38 +45,6 @@ PRODUCT_VENDOR_PROPERTIES += \
     persist.logd.logpersistd.buffer=all \
     persist.logd.logpersistd.size=8 \
     persist.logd.logpersistd.rotate_kbytes=4096
-
-# ---------------------------------------------------------------------------
-# 产品标识
-# ---------------------------------------------------------------------------
-PRODUCT_NAME := orangepi_3b
-PRODUCT_DEVICE := orangepi_3b
-PRODUCT_BRAND := orangepi_3b
-PRODUCT_MODEL := orangepi_3b
-PRODUCT_MANUFACTURER := Xunlong
-PRODUCT_CHARACTERISTICS := tablet
-
-# ---------------------------------------------------------------------------
-# 默认语言 / 地区 / 时区：中文（中国）
-#
-# 语言与地区：
-#   PRODUCT_LOCALES 的第一项会被 build/soong/scripts/gen_build_prop.py 写成
-#   ro.product.locale（zh_CN -> zh-CN）。Java 运行时 AndroidRuntime::readLocale()
-#   在没有 persist.sys.locale 时按 ro.product.locale 初始化默认 Locale，
-#   因此首启即为“中文（简体，中国）”。
-#   这里只把 zh_CN 前移到继承列表首位，保留 AOSP 默认的完整语言集合，
-#   不缩减语言选择界面的可选语言。
-#
-# 时区：
-#   SystemTimeZone.initializeTimeZoneSettingsIfRequired() 启动时校验
-#   persist.sys.timezone，非法才回落 GMT。这里给出合法的 Asia/Shanghai 作为
-#   出厂默认。persist.* 属性的语义是“默认值”：/data/property 中已有的用户
-#   设置会在启动后覆盖 build.prop 里的值，不会影响用户在设置中修改时区。
-# ---------------------------------------------------------------------------
-PRODUCT_LOCALES := zh_CN $(filter-out zh_CN,$(PRODUCT_LOCALES))
-
-PRODUCT_PROPERTY_OVERRIDES += \
-    persist.sys.timezone=Asia/Shanghai
 
 # ---------------------------------------------------------------------------
 # 无线能力产品开关
@@ -574,3 +543,53 @@ PRODUCT_SOONG_NAMESPACES += \
     external/minigbm \
     external/swiftshader \
     external/v4l2_codec2
+
+# ---------------------------------------------------------------------------
+# LineageOS 公共产品配置与产品标识
+# ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# 调试版本（eng/userdebug）ADB 与串口控制台
+#
+# WITH_ADB_INSECURE 由 LineageOS 公共配置识别：
+#   - ro.adb.secure=0：关闭 adbd 主机 RSA 授权，避免未授权无法调试；
+#   - WITH_SU=true：按 LineageOS common.mk 的 Root 逻辑为非 user 版本安装 su；
+#   - 同时不再设置 PRODUCT_NOT_DEBUGGABLE_IN_USERDEBUG，使 ro.debuggable=1，
+#     AOSP init.rc 才会在 ro.debuggable=1 时启动 /dev/console 上的 console
+#     shell；本板内核命令行最后绑定 console=ttyS2，因此串口可交互输入。
+# user 版本不开启，保持安全默认（ro.adb.secure=1、ro.debuggable=0）。
+#
+# 出厂调试串口：eng/userdebug 默认启用 USB ADB（persist 属性，用户仍可在开发者选项中关闭）。
+# user 版本保持系统默认（不默认开启调试）；AdbService 启动时会读取 persist.sys.usb.config
+# 决定是否把 ADB 加入 USB functions。
+# ---------------------------------------------------------------------------
+ifneq ($(TARGET_BUILD_VARIANT),user)
+# LineageOS 开发者选项自带 adb 启用 root 权限功能
+# WITH_SU := true
+WITH_ADB_INSECURE := true
+PRODUCT_PROPERTY_OVERRIDES += persist.sys.usb.config=adb
+endif
+
+$(call inherit-product, vendor/lineage/config/common_full_tablet_wifionly.mk)
+
+PRODUCT_NAME := lineage_orangepi_3b
+PRODUCT_DEVICE := orangepi_3b
+PRODUCT_BRAND := orangepi_3b
+PRODUCT_MODEL := orangepi_3b
+PRODUCT_MANUFACTURER := Xunlong
+PRODUCT_CHARACTERISTICS := tablet
+
+# ---------------------------------------------------------------------------
+# 默认语言 / 地区 / 时区：中文（中国）
+#
+# 放在所有产品继承之后，确保 LineageOS 与基础产品片段不会覆盖出厂默认值。
+#   PRODUCT_LOCALES 的第一项会被 gen_build_prop.py 写成 ro.product.locale
+#   （zh_CN -> zh-CN）。Java 运行时 AndroidRuntime::readLocale() 在没有
+#   persist.sys.locale 时按 ro.product.locale 初始化默认 Locale，因此首启
+#   即为“中文（简体，中国）”。只把 zh_CN 前移到首位，保留完整语言集合。
+#   SystemTimeZone 初始化时校验 persist.sys.timezone，非法才回落 GMT；
+#   persist.* 在 /data/property 中已有的用户设置会覆盖这里的出厂默认值。
+# ---------------------------------------------------------------------------
+PRODUCT_LOCALES := zh_CN $(filter-out zh_CN,$(PRODUCT_LOCALES))
+
+PRODUCT_PROPERTY_OVERRIDES += \
+    persist.sys.timezone=Asia/Shanghai

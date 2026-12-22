@@ -2,7 +2,7 @@
 
 ## 1. 项目概览
 
-这是一个硬件适配 AOSP（版本请自行确认：`cat build/make/core/build_id.mk | grep BUILD_ID=`）原生系统的项目，项目目录是原生 AOSP 的代码结构。
+这是一个硬件适配 LineageOS 24.0(AOSP 17) 系统的项目，项目目录是原生 AOSP 的代码结构。
 
 采用 `Repo` + `local_manifests` 的形式进行版本管理。本地设备相关的配置、代码以 `local_manifests` 形式注入；
 
@@ -39,6 +39,12 @@ U-Boot 和 Kernel 也以软连接的形似连接到 u-boot 和 kernel-x.xx 目�
 - `prebuilts/`：预编译工具链和二进制，不要手动修改。
 - `build/`：Soong/Make 构建系统配置。
 - `out/`：构建输出目录，由构建系统生成，不要提交或编辑。
+
+### LineageOS 外部目录前置条件
+
+- `kernel-6.18` 软链接指向工作区上级的 `../kernel_android-17-6.18`，内核镜像、模块、DTB 与 DTBO 来自其 `out/orangepi3b/dist` 发布目录。
+- `u-boot` 软链接指向工作区上两级的 `../../bootloader/u-boot`，构建所需 `build/idbloader.img` 与 `build/u-boot.itb` 由该目录产出。
+- 两个软链接由 `vendor/6xyun/.hook/links.py` 在 `post-sync` 时按工作区根目录相对路径创建；换机器或新检出时必须保持同级外部目录存在，否则钩子会跳过对应软链接并打印提示，相关镜像会因缺少产物而构建失败。
 
 ## 4. 常用命令 (仅作为参考，由用户执行)
 
