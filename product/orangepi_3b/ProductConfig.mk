@@ -95,7 +95,10 @@ PRODUCT_BUILD_DTBO_IMAGE := true
 PRODUCT_BUILD_SYSTEM_IMAGE := true
 PRODUCT_BUILD_VENDOR_IMAGE := true
 PRODUCT_BUILD_PRODUCT_IMAGE := true
-PRODUCT_BUILD_USERDATA_IMAGE := true
+# 不生成真实 userdata 镜像：userdata.img 由
+# vendor/6xyun/product/common/build/BuildUserdataImage.mk 生成全零稀疏占位镜像，
+# 刷入后触发首次启动按存储实际容量格式化 /data。
+PRODUCT_BUILD_USERDATA_IMAGE := false
 
 # 不启用镜像校验：不生成校验镜像（分区空置）
 PRODUCT_BUILD_VBMETA_IMAGE := false

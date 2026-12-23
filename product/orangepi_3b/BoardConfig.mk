@@ -261,8 +261,13 @@ BOARD_DEFAULT_DYNAMIC_PARTITIONS_SIZE := 2143289344 # 约 2044 MiB，非 A/B 下
 # ---------------------------------------------------------------------------
 # 用户数据分区
 # ---------------------------------------------------------------------------
+# 设备端 userdata 由 parameter.txt 的 `userdata:grow` 从固定位置延伸到存储
+# 末尾，实际容量取决于存储介质，构建期无法得知。因此这里的 userdata.img 不是
+# 真实文件系统镜像，而是由 BuildUserdataImage.mk 生成的 256 MiB 全零稀疏占位
+# 镜像；刷入后由首次启动的 vold 按实际分区容量格式化并加密。文件系统类型仅
+# 保留给 misc_info/上层工具描述 /data 的目标类型。
 BOARD_USERDATAIMAGE_FILE_SYSTEM_TYPE := f2fs
-BOARD_USERDATAIMAGE_PARTITION_SIZE := 21474836480 # 20 GiB
+BOARD_USERDATAIMAGE_PARTITION_SIZE := 268435456 # 256 MiB，占位镜像逻辑大小
 
 # ---------------------------------------------------------------------------
 # 显示与音频（无 GPU 驱动：软件图形回退；无声卡驱动：占位音频服务）
