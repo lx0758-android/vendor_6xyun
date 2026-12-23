@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+     SPDX-FileCopyrightText: The LineageOS Project
+     SPDX-License-Identifier: Apache-2.0
+
+     800x480 @120dpi 下逻辑宽度约 1067dp、高度约 640dp，会命中 setupdesign 的
+     w840dp-h480dp 宽屏双栏资源。原始 dp/sp 值在该密度下物理尺寸只有 75%，
+     导致左侧返回按钮和标题相对右侧内容明显偏小。这里放大左侧头部区域。
+-->
+<resources>
+    <!-- 返回按钮：48dp/24dp 图标 -> 64dp/32dp 图标，恢复接近 mdpi 的物理尺寸 -->
+    <dimen name="sud_glif_expressive_back_button_min_size">64dp</dimen>
+    <dimen name="sud_glif_expressive_back_button_height">64dp</dimen>
+    <dimen name="sud_glif_expressive_back_button_margin_start">48dp</dimen>
+
+    <!-- 左侧 header 垂直居中后，标题只需图标下方常规间距 -->
+    <dimen name="sud_glif_header_title_margin_top_material_you">16dp</dimen>
+
+    <!-- 左侧头部文字放大，与右侧内容视觉比例协调 -->
+    <dimen name="sud_glif_expressive_header_title_size">40sp</dimen>
+    <dimen name="sud_glif_expressive_header_title_line_height">48sp</dimen>
+    <dimen name="sud_glif_expressive_description_text_size">18sp</dimen>
+</resources>

@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+     SPDX-FileCopyrightText: The LineageOS Project
+     SPDX-License-Identifier: Apache-2.0
+
+     小屏 120dpi 下放大 SetupDesign expressive 悬浮返回按钮的图标，
+     按钮外框尺寸由 dimens 中的 sud_glif_expressive_back_button_min_size 控制。
+-->
+<com.google.android.material.button.MaterialButton
+    xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    xmlns:tools="http://schemas.android.com/tools"
+    android:id="@+id/floating_back_button"
+    style="?attr/materialIconButtonFilledStyle"
+    android:layout_width="wrap_content"
+    android:layout_height="wrap_content"
+    android:minWidth="@dimen/sud_glif_expressive_back_button_min_size"
+    android:minHeight="@dimen/sud_glif_expressive_back_button_min_size"
+    android:contentDescription="@string/sud_back_button_label"
+    android:filterTouchesWhenObscured="true"
+    android:visibility="gone"
+    app:backgroundTint="?attr/colorSurfaceContainerHigh"
+    app:icon="@drawable/sud_ic_arrow_back"
+    app:iconSize="32dp"
+    app:iconTint="?attr/colorOnSurface"
+    app:rippleColor="@color/sud_back_button_ripple_color"
+    tools:visibility="visible" />

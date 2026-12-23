@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+     SPDX-FileCopyrightText: The LineageOS Project
+     SPDX-License-Identifier: Apache-2.0
+
+     800x480 小屏下桌面单行高度有限，DeskClock 时钟 widget 会被压缩到比图标还小。
+     收紧 widget 内部留白，让字体在有限高度内尽量放大。
+-->
+<resources>
+    <dimen name="widget_padding">4dp</dimen>
+</resources>

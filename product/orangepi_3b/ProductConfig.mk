@@ -216,11 +216,13 @@ PRODUCT_VENDOR_PROPERTIES += \
 
 PRODUCT_PROPERTY_OVERRIDES += \
     ro.opengles.version=196609 \
-    ro.sf.lcd_density=160
+    ro.sf.lcd_density=120
 
 # 7 寸 800x480 面板的 per-display 密度。display_port_<n> 的 n 必须与
 # `dumpsys SurfaceFlinger --display-id` 中 DSI 的 port 一致；不一致时
 # 重命名该文件。ro.sf.lcd_density 只作为内部屏回退。
+# 密度取 120：800x480px 对应 1067x640dp，可触发平板风格布局（如设置），
+# 同时为小屏上的相机、Launcher 留出更多布局空间。
 PRODUCT_COPY_FILES += \
     vendor/6xyun/product/orangepi_3b/etc/displayconfig/display_port_0.xml:$(TARGET_COPY_OUT_VENDOR)/etc/displayconfig/display_port_0.xml
 
@@ -590,6 +592,11 @@ PRODUCT_CHARACTERISTICS := tablet
 #   persist.* 在 /data/property 中已有的用户设置会覆盖这里的出厂默认值。
 # ---------------------------------------------------------------------------
 PRODUCT_LOCALES := zh_CN $(filter-out zh_CN,$(PRODUCT_LOCALES))
+
+# LineageOS common.mk 通过 CUSTOM_LOCALES 追加额外语言，product_config.mk 会把
+# 它们并入 PRODUCT_LOCALES，但合并前会打印一条 "Adding CUSTOM_LOCALES ..."。
+# 这里提前并入，保持最终语言集合一致且不产生构建日志噪音。
+PRODUCT_LOCALES += $(CUSTOM_LOCALES)
 
 PRODUCT_PROPERTY_OVERRIDES += \
     persist.sys.timezone=Asia/Shanghai

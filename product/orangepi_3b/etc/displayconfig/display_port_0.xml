@@ -10,7 +10,7 @@
         <density>
             <height>480</height>
             <width>800</width>
-            <density>160</density>
+            <density>120</density>
         </density>
     </densityMapping>
 </displayConfiguration>

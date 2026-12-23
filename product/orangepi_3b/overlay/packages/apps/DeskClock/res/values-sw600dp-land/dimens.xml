@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+     SPDX-FileCopyrightText: The LineageOS Project
+     SPDX-License-Identifier: Apache-2.0
+
+     800x480 横屏小屏（120dpi 下 sw600dp-land）默认上限 90dp 会限制时钟字体。
+     放宽上限，由 DigitalAppWidgetProvider.optimizeSizes() 按 widget 实际高度自适应。
+-->
+<resources>
+    <dimen name="widget_max_clock_font_size">160dp</dimen>
+</resources>
