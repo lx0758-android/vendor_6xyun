@@ -600,3 +600,21 @@ PRODUCT_LOCALES += $(CUSTOM_LOCALES)
 
 PRODUCT_PROPERTY_OVERRIDES += \
     persist.sys.timezone=Asia/Shanghai
+
+# ---------------------------------------------------------------------------
+# 预编译应用集成：Via 浏览器
+#
+# 模块定义：vendor/6xyun/source/apps/Via/Android.bp（android_app_import）
+# 安装位置：/product/app/Via/Via.apk（product_specific: true）
+# 签名：保留 APK 原始第三方签名（presigned: true）
+#
+# 覆盖自带浏览器：模块内声明 overrides: ["Jelly", "Browser2"]。若被覆盖的
+# 模块同时出现在 PRODUCT_PACKAGES，构建系统会将其从安装列表移除，因此
+# LineageOS 的 Jelly（org.lineageos.jelly）不会进入 /product 镜像，Via 成为
+# 系统内唯一处理 http/https 的浏览器。
+# 桌面默认浏览器图标见
+# vendor/6xyun/product/orangepi_3b/overlay/packages/apps/Launcher3/res/xml/default_workspace_6x5.xml
+# （保持 APP_BROWSER 隐式意图，运行时唯一匹配到 Via）。
+# ---------------------------------------------------------------------------
+PRODUCT_PACKAGES += \
+    Via

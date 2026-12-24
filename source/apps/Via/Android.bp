@@ -1,0 +1,198 @@
+// ============================================================================
+// 预编译 APK 集成模板 —— 以 Via 浏览器为例
+//
+// 目录结构：
+//   vendor/6xyun/source/apps/Via/
+//   ├── Android.bp       本文件
+//   └── Via.apk          待安装的预编译 APK
+//
+// 生效方式：
+//   1. 在单板产品配置中把模块名加入 PRODUCT_PACKAGES（本模块已写入
+//      vendor/6xyun/product/orangepi_3b/ProductConfig.mk）。
+//   2. 产品配置已声明 PRODUCT_SOONG_NAMESPACES += vendor/6xyun/source，
+//      本文件位于其子目录，会被 Soong 自动扫描，无需额外登记命名空间。
+//
+// 本模块现状（Via 7.7.0，包名 mark.via）：
+//   - 保留 APK 原始第三方签名（CN=Various Tu），不重签；
+//   - 安装到 /product/app/Via/Via.apk；
+//   - 覆盖 LineageOS 自带浏览器 Jelly 及 AOSP Browser2（见 overrides）。
+// ============================================================================
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+android_app_import {
+    // ------------------------------------------------------------------------
+    // 1. 基本标识
+    // ------------------------------------------------------------------------
+    // 必填：Soong 模块名，也是 PRODUCT_PACKAGES 中引用的名字。
+    name: "Via",
+
+    // 必填：APK 文件路径，相对本 Android.bp 所在目录。
+    apk: "Via.apk",
+
+    // 安装后的 APK 文件名，默认由 name 推导为 "Via.apk"。
+    // filename: "Via.apk",
+
+    // ------------------------------------------------------------------------
+    // 2. 签名配置（以下互斥项按需只选一项）
+    // ------------------------------------------------------------------------
+    // 方案 A（当前启用）：保留 APK 自带签名，原样安装。
+    //   适合第三方发布包，签名证书不变，应用自身的签名校验/升级链路不受影响。
+    //   注意：targetSdkVersion >= 30 的 presigned APK 必须同时设置
+    //   preprocessed: true（见第 5 节），否则 Soong 会拒绝，因为构建期的
+    //   zip 处理会破坏 APK 的 v2/v3 签名。
+    presigned: true,
+
+    // 方案 B：使用构建系统证书重新签名。
+    //   值是默认证书目录中的名字（platform / testkey / shared / media），
+    //   或 Soong 证书模块名（形如 ":my_cert"）。
+    //   与 presigned、default_dev_cert 互斥。重新签名后应用内签名指纹会变化。
+    // certificate: "platform",
+
+    // 方案 C：附加证书（用于签名轮换，只能与 certificate 搭配）。
+    // 格式必须是 android_app_certificate 模块，形如 ":my_cert"。
+    // additional_certificates: [":my_cert"],
+
+    // 方案 D：使用默认开发证书（testkey）签名；非必要不要用。
+    // 与 certificate、presigned 互斥。
+    // default_dev_cert: true,
+
+    // 签名轮换谱系文件（signing certificate lineage），一般不需要。
+    // lineage: "lineage.bin",
+
+    // 覆盖 apksig 的 rotation-min-sdk-version 默认值，一般不需要。
+    // rotation_min_sdk_version: "28",
+
+    // ------------------------------------------------------------------------
+    // 3. 安装分区与目录
+    // ------------------------------------------------------------------------
+    // 安装到 /product/app/Via/Via.apk。
+    // 注意：分区属性 product_specific / system_ext_specific / vendor /
+    // device_specific 等通常只能选一个；不设置时默认装到 /system/app。
+    product_specific: true,
+    // system_ext_specific: true,   // 安装到 /system_ext/app
+    // vendor: true,                // 安装到 /vendor/app
+    // device_specific: true,       // 安装到 /odm/app（隐含 soc_specific）
+    // proprietary: true,           // 旧式 vendor 写法，等价 vendor: true
+    // soc_specific: true,          // 等价 vendor: true
+
+    // 安装到默认路径下的子目录，例如 /product/app/<name>。
+    // relative_install_path: "MySubDir",
+
+    // true 时不追加模块名子目录，直接装成 /product/app/Via.apk
+    // （默认 false，即 /product/app/Via/Via.apk）。
+    // install_path_skip_module_dir: true,
+
+    // true 时安装为 priv-app（/product/priv-app/...），可获得 privileged 权限。
+    // 前提：应用申请的 signature|privileged 权限必须写入分区的
+    // etc/permissions/privapp-permissions-*.xml 白名单，否则权限被拒且可能
+    // 触发开机告警。Via 作为普通浏览器不需要，故保持关闭。
+    // privileged: true,
+
+    // ------------------------------------------------------------------------
+    // 4. 覆写与依赖
+    // ------------------------------------------------------------------------
+    // 列出被本模块覆盖的模块名：若这些模块同时出现在 PRODUCT_PACKAGES，
+    // 构建系统会把它们从安装列表移除（见 build/make/core/main.mk 的
+    // module-overrides / product-installed-modules）。
+    //   Jelly    —— LineageOS 自带浏览器（包名 org.lineageos.jelly）；
+    //   Browser2 —— AOSP 自带浏览器（包名 org.chromium.webview_shell）。
+    // 由此实现“用 Via 取代自带浏览器”，无需修改上游，也不依赖继承顺序。
+    overrides: [
+        "Jelly",
+        "Browser2",
+    ],
+
+    // 始终随本模块一起安装的附加模块（例如权限白名单 XML、sysconfig XML）。
+    // required: [
+    //     "my-app-privapp-permissions.xml",
+    // ],
+
+    // ------------------------------------------------------------------------
+    // 5. 预编译产物处理（按需开启）
+    // ------------------------------------------------------------------------
+    // true 表示 APK 已经自行完成所有处理（对齐/压缩/签名），Soong 直接原样
+    // 拷贝，不再执行 zip-align、dex/JNI 解压、重签等处理；默认 false。
+    // Via 的 targetSdkVersion=37，presigned 时必须开启此项以保住 v2/v3 签名；
+    // 构建仍会校验 zipalign 与内嵌 JNI .so 的存储方式（Via 已通过：zipalign OK、
+    // resources.arsc 未压缩、无内嵌 .so）。
+    preprocessed: true,
+
+    // 配合 preprocessed 使用，跳过对齐/JNI/dex 相关检查；默认 false。
+    // 仅当 APK 本身不满足检查、且确认可接受时才开启，否则脚本会报
+    // "does not actually have any issues"。
+    // skip_preprocessed_apk_checks: true,
+
+    // 移除未使用架构（如 32 位）的内嵌 JNI .so，减小安装体积；默认 false。
+    // strip_unused_jni_arch: true,
+
+    // 对输出 APK 做 gzip 压缩；默认 false，普通应用不要开。
+    // compress_apk: false,
+
+    // 生成 package-export.apk，供其他模块引用本应用资源；默认 false。
+    // export_package_resources: true,
+
+    // 从分裂 APK/APK 集中提取指定子 APK 后再安装，值为 APK 内路径。
+    // extract_apk: "base.apk",
+
+    // 预编译变体遮蔽的源码模块名；主线条目一般不需要。
+    // source_module_name: "MyApp",
+
+    // 主线模块的 .prebuilt_info 文件路径，非主线应用不需要。
+    // prebuilt_info: "my.prebuilt_info",
+
+    // ------------------------------------------------------------------------
+    // 6. dex 预编译（dex2oat）
+    // ------------------------------------------------------------------------
+    // 第三方预编译 APK 建议关闭 dexpreopt：避免构建期对不可控字节码做 AOT
+    // 优化带来耗时或兼容问题；运行时首次启动再 JIT 优化。
+    // 默认值为 true（开启）。
+    dex_preopt: {
+        enabled: false,
+
+        // 生成 .art 应用镜像，可减少首次启动时间，但增大镜像体积；
+        // 常被热更新/自行加载 dex 的应用不要开。
+        // app_image: false,
+
+        // 使用 profile 引导优化；默认在匹配到 profile 时为 true。
+        // profile_guided: false,
+
+        // profile 文件路径（相对本 Android.bp）；默认空。
+        // profile: "app.prof",
+
+        // 用 profile 生成与优化后 dex 匹配的新 profile；默认 false。
+        // enable_profile_rewriting: false,
+    },
+
+    // ------------------------------------------------------------------------
+    // 7. 其他通用属性（模板备查）
+    // ------------------------------------------------------------------------
+    // 模块总开关；默认 true，设为 false 时本模块不参与构建。
+    // enabled: true,
+
+    // 指定设备架构对应的 APK 变体（常见于区分 arm64/arm 的预编译包）。
+    // arch_variants: [
+    //     {
+    //         arm64: {
+    //             apk: "Via-arm64.apk",
+    //         },
+    //         armeabi-v7a: {
+    //             apk: "Via-arm.apk",
+    //         },
+    //     },
+    // ],
+
+    // 指定屏幕密度对应的 APK 变体（常见于按 dpi 分包发布的 APK）。
+    // dpi_variants: [
+    //     {
+    //         xhdpi: {
+    //             apk: "Via-xhdpi.apk",
+    //         },
+    //         xxhdpi: {
+    //             apk: "Via-xxhdpi.apk",
+    //         },
+    //     },
+    // ],
+}

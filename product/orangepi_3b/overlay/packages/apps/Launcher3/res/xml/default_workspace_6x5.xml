@@ -56,8 +56,14 @@
         launcher:screen="4"
         launcher:x="4"
         launcher:y="0" >
+        <!-- 默认浏览器图标用隐式意图匹配 APP_BROWSER：
+             Via 的 mark.via.Shell 声明了 MAIN/LAUNCHER/APP_BROWSER，且自带
+             浏览器 Jelly/Browser2 已被模块 overrides 移除，运行时唯一匹配到 Via。
+             不写死包名/类名，后续更换同功能浏览器 APK 无需改桌面布局。 -->
         <favorite launcher:uri="#Intent;action=android.intent.action.MAIN;category=android.intent.category.APP_BROWSER;end" />
-        <favorite launcher:uri="http://www.baidu.com/" />
+        <!-- 同位置保留百度 URL 快捷方式；打开 http 链接时由 Via 的
+             mark.via.Trampoline 处理（Jelly 已在产品配置中被 Via 覆盖移除）。 -->
+        <favorite launcher:uri="https://www.baidu.com/" />
     </resolve>
 
     <!-- Screen 0 -->
